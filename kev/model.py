@@ -457,15 +457,22 @@ class DecisionModel(nn.Module):
             cache.crop(-(len(enc["ids"]) - Ls))
         return [F.softmax(z, -1).cpu() for z in self._readout(h, enc)]
 
+    @property
+    def batches_requests(self):
+        """Whether probs_batch runs requests in shared passes (kev.cuda_graphs.run_batch): hybrid backbones with CUDA
+        graphs, or on NVIDIA CUDA (torch.version.hip is None) when graphs are off. ROCm and other backends stay serial."""
+        return self.hybrid and (self.graphs is not None or (str(self.device).startswith("cuda") and torch.version.hip is None))
+
     @torch.no_grad()
     def probs_batch(self, encs, prefixes, keep):
         """kev.serve's model thread: several requests at once. prefixes[i] is request i's cached state prefix or None;
         keep[i] whether to return its new prefix. -> (probs per request, prefix per request: the cached one, the new one if
-        kept, else None). On CUDA a hybrid backbone batches requests together (kev.cuda_graphs.run_batch: CUDA graphs for
-        passes that fit the static buffers, eager batched passes for the rest and when graphs are off); every other backend
-        runs one request at a time. Rows are independent, so a request's answers do not depend on the batch."""
+        kept, else None). On NVIDIA CUDA a hybrid backbone batches requests together (kev.cuda_graphs.run_batch: CUDA
+        graphs for passes that fit the static buffers, eager batched passes for the rest and when graphs are off); ROCm
+        and every other backend run one request at a time. Rows are independent, so a request's answers do not depend on
+        the batch."""
         if not encs: return [], []
-        if not self.hybrid or (self.graphs is None and not str(self.device).startswith("cuda")):
+        if not self.batches_requests:
             out = [probs_one(self, e, p, k) for e, p, k in zip(encs, prefixes, keep)]
             return [o[0] for o in out], [o[1] for o in out]
         splits = [rows_of(e) for e in encs]

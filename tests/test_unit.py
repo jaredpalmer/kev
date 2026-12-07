@@ -446,13 +446,16 @@ def test_graph_buckets_and_length_groups():
 
 def test_length_groups_eager_max_tokens():
     """Eager length_groups (max_tokens set) drops power-of-two buckets, merges near-equal lengths while padding stays
-    under PASS_TOKENS, enforces n * max(L) <= max_tokens (except a single over-budget item alone), and is optimal."""
+    under PASS_TOKENS, enforces n * max(L) <= max_tokens (except a single over-budget item alone), bounds unequal-length
+    dense masks by max_mask_elements (keeping equal-length merges mask-free), and is optimal."""
     import itertools
-    from kev.cuda_graphs import PASS_TOKENS, length_groups
+    from kev.cuda_graphs import EAGER_MASK_ELEMENTS, PASS_TOKENS, length_groups
     from kev.model import ROW_PASS_TOKENS
-    assert length_groups([2200, 2201], 16, max_tokens=ROW_PASS_TOKENS) == [[0, 1]]           # 1-token pad < PASS_TOKENS: merges
-    assert length_groups([2000, 2300], 16, max_tokens=ROW_PASS_TOKENS) == [[0], [1]]         # 300-token pad > PASS_TOKENS: splits
-    groups = length_groups([2200] * 8, 16, max_tokens=ROW_PASS_TOKENS)
+    assert length_groups([2200, 2201], 16, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS) == [[0, 1]]  # 1-token pad < PASS_TOKENS, mask < cap: merges
+    assert length_groups([2000, 2300], 16, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS) == [[0], [1]]  # 300-token pad > PASS_TOKENS: splits
+    assert length_groups([8000, 8001], 16, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS) == [[0], [1]]  # 2*8001^2 > EAGER_MASK_ELEMENTS: serial fallback
+    assert length_groups([8000, 8000], 16, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS) == [[0, 1]]    # equal length -> masks=None: still merges
+    groups = length_groups([2200] * 8, 16, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS)
     assert len(groups) == 2 and all(len(g) == 1 or len(g) * 2200 <= ROW_PASS_TOKENS for g in groups)
     assert length_groups([ROW_PASS_TOKENS + 500], 16, max_tokens=ROW_PASS_TOKENS) == [[0]]   # over-budget item alone still runs
     assert length_groups([2000, ROW_PASS_TOKENS + 500], 16, max_tokens=ROW_PASS_TOKENS) == [[0], [1]]
@@ -463,6 +466,9 @@ def test_length_groups_eager_max_tokens():
               for k in range(len(order)) for cuts in itertools.combinations(range(1, len(order)), k)]
     legal = [g for g in splits if all(len(x) <= 4 and (len(x) == 1 or len(x) * max(lengths[i] for i in x) <= 600) for x in g)]
     assert cost(length_groups(lengths, 4, max_tokens=600), lengths) == min(cost(g, lengths) for g in legal)
+    legal_mask = [g for g in legal if all(len(x) == 1 or min(lengths[i] for i in x) == max(lengths[i] for i in x)
+                                          or len(x) * max(lengths[i] for i in x) ** 2 <= 40000 for x in g)]
+    assert cost(length_groups(lengths, 4, max_tokens=600, max_mask_elements=40000), lengths) == min(cost(g, lengths) for g in legal_mask)
 
 
 def test_run_batch_matches_probs_one_and_preserves_cache(tiny_model, monkeypatch):
@@ -599,19 +605,47 @@ def test_run_batch_routing_dispatch_and_oom_cleanup(tiny_model, monkeypatch):
     assert calls["e_rows"] == [1, 2]                       # [only the long row of req 4, the 2 >BANK_WIDTH rows]
     assert all(c is not None for c in caches)
 
-    # probs_batch dispatch: CPU and non-hybrid stay on probs_one; CUDA hybrid with graphs=None delegates to run_batch
+    # probs_batch dispatch: CPU, ROCm (HIP), and non-hybrid stay on probs_one; NVIDIA CUDA with graphs=None delegates to run_batch
     seen = []
     monkeypatch.setattr(M, "probs_one", lambda self, e, p, k: seen.append("one") or ([torch.tensor([0.5, 0.5])], None))
     monkeypatch.setattr(cg, "run_batch", lambda lm, pad, reqs, graphs=None: seen.append(("batch", graphs)) or (torch.zeros(len(reqs) * 3, m.lm.config.hidden_size), [None] * len(reqs)))
     monkeypatch.setattr(m, "_readout_many", lambda X, ks: [torch.tensor([0.5] * k) for k in ks])
+    assert not m.batches_requests
     m.probs_batch([encs[0]], [None], [False])
     assert seen == ["one"]
-    seen.clear(); monkeypatch.setattr(m, "device", "cuda")
+    seen.clear(); monkeypatch.setattr(m, "device", "cuda"); monkeypatch.setattr(torch.version, "hip", None)
+    assert m.batches_requests
     m.probs_batch([encs[0]], [None], [False])
     assert seen == [("batch", None)]
-    seen.clear(); monkeypatch.setattr(m, "hybrid", False)
+    seen.clear(); monkeypatch.setattr(torch.version, "hip", "6.2.41133")
+    assert not m.batches_requests
     m.probs_batch([encs[0]], [None], [False])
     assert seen == ["one"]
+    seen.clear(); monkeypatch.setattr(torch.version, "hip", None); monkeypatch.setattr(m, "hybrid", False)
+    assert not m.batches_requests
+    m.probs_batch([encs[0]], [None], [False])
+    assert seen == ["one"]
+
+    # Between two eager groups with keep=False, group 1's state cache and layer tensors are freed before group 2's prefill starts
+    monkeypatch.undo()
+    monkeypatch.setattr(cg, "ROW_PASS_TOKENS", 1)   # force one request per eager group
+    prev_refs, alive_at_next_prefill = [], []
+    def tracked_group_states(lm, pad, items, dev, dt):
+        if prev_refs:
+            gc.collect()
+            alive_at_next_prefill.append([r() is not None for r in prev_refs])
+        c = orig_states(lm, pad, items, dev, dt)
+        prev_refs.clear()
+        prev_refs.append(weakref.ref(c))
+        for l in c.layers:
+            for t in cg.layer_tensors(l): prev_refs.append(weakref.ref(t))
+        return c
+    monkeypatch.setattr(cg, "_eager_states", tracked_group_states)
+    req_two = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], None, False, [[r["decide"], *r["opts"]] for r in rows])
+               for S, Sp, rows in (splits[0], splits[5])]
+    _, out_caches_two = cg.run_batch(m.lm, m.pad_id, req_two, graphs=None)
+    assert out_caches_two == [None, None]
+    assert len(alive_at_next_prefill) == 1 and not any(alive_at_next_prefill[0])
 
     # OOM during eager row pass releases the state cache created in run_batch
     monkeypatch.undo()

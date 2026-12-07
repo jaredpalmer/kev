@@ -52,6 +52,8 @@ GRAPH_ROW = 1024       # longest question-row bucket the row pass graphs
 GRAPH_ROWS = 32        # question rows per graphed pass; more run as several replays
 GRAPH_STATES = 16      # states per state pass: the bank's entries
 BANK_WIDTH = 4096      # positions per bank entry (states are right-aligned in it; about 2 GB for 16 entries on Kev-4B and 9B)
+EAGER_MASK_ELEMENTS = GRAPH_STATES * GRAPH_STATE * GRAPH_STATE   # 16M elements (~32 MiB bf16): ceiling for explicit 4D
+                       # eager padding masks, matching the largest graphed state pass; larger unequal groups run serially
 GRAPHS_KEPT = 256      # captured graphs kept, least recently used evicted (a busy server met ~160 on mixed traffic)
 PASS_TOKENS = 256      # tokens a pass costs however few it holds: below about this many, a pass is bound by reading the
                        # weights, not by compute (bf16 GEMMs: peak FLOP/s over memory bandwidth is ~200-400 on H100, H200, B200, L40S)
@@ -75,12 +77,14 @@ def count_bucket(n):
     return bucket(n, steps=4, floor=1)
 
 
-def length_groups(lengths, cap, max_tokens=None):
+def length_groups(lengths, cap, max_tokens=None, max_mask_elements=None):
     """Indices grouped into padded passes of at most `cap` items, in order of length, computing the fewest tokens.
     For CUDA graphs (max_tokens=None): each pass costs max(PASS_TOKENS, count_bucket(items) x bucket(longest)).
     For eager passes (max_tokens set): exact padding (no buckets), a fixed PASS_TOKENS weight-read cost per pass (so
-    consecutive items merge while their padding stays under PASS_TOKENS), and at most max_tokens per pass (or one
-    over-budget item alone). Optimal among groupings of consecutive lengths (ties keep larger passes)."""
+    consecutive items merge while their padding stays under PASS_TOKENS), at most max_tokens per pass (or one
+    over-budget item alone), and when max_mask_elements is set, unequal-length groups whose n * L^2 dense mask would
+    exceed that ceiling stay split (falling back to single-item mask-free passes). Optimal among groupings of
+    consecutive lengths (ties keep larger passes)."""
     order = sorted(range(len(lengths)), key=lengths.__getitem__)
     padded = [lengths[i] if max_tokens else bucket(lengths[i]) for i in order]
     counts = None if max_tokens else [0] + [count_bucket(n) for n in range(1, cap + 1)]
@@ -89,6 +93,7 @@ def length_groups(lengths, cap, max_tokens=None):
         for i in range(max(0, j - cap), j):
             n, L = j - i, padded[j - 1]
             if max_tokens and n > 1 and n * L > max_tokens: continue
+            if max_mask_elements and n > 1 and padded[i] < L and n * L * L > max_mask_elements: continue
             cost = best[i] + (PASS_TOKENS + n * L if max_tokens else max(PASS_TOKENS, counts[n] * L))
             if cost < best[j]: best[j], cut[j] = cost, i
     groups, j = [], len(order)
@@ -97,7 +102,7 @@ def length_groups(lengths, cap, max_tokens=None):
 
 
 class Request(NamedTuple):
-    """One request for run_batch / CudaGraphs.run."""
+    """One request for run_batch."""
     state: list        # the state's token ids
     positions: list    # and their position ids
     rows: list         # its question rows, [(token ids, position ids)]
@@ -221,7 +226,9 @@ def _eager_rows(lm, pad_id, rows, out, device, dtype):
     if not rows: return
     for idx in length_groups([len(r.ids) for r, _, _ in rows], GRAPH_ROWS, max_tokens=ROW_PASS_TOKENS):
         Lb, Sr = max(len(rows[i][0].ids) for i in idx), max(rows[i][0].state_len for i in idx)
-        step = max(1, min(GRAPH_ROWS, ROW_PASS_TOKENS // (Sr + Lb)))
+        has_pad = min(len(rows[i][0].ids) for i in idx) < Lb or min(rows[i][0].state_len for i in idx) < Sr
+        mask_step = EAGER_MASK_ELEMENTS // (Lb * (Sr + Lb)) if has_pad else GRAPH_ROWS
+        step = max(1, min(GRAPH_ROWS, ROW_PASS_TOKENS // (Sr + Lb), mask_step))
         for start in range(0, len(idx), step):
             part = [rows[i] for i in idx[start:start + step]]
             N = len(part)
@@ -245,6 +252,8 @@ def _eager_rows(lm, pad_id, rows, out, device, dtype):
             ids = torch.tensor([list(r.ids) + [pad_id] * (Lb_p - len(r.ids)) for r, _, _ in part], dtype=torch.long, device=device)
             pos = torch.tensor([list(r.pos) + [0] * (Lb_p - len(r.pos)) for r, _, _ in part], dtype=torch.long, device=device)
             rl, pl = [len(r.ids) for r, _, _ in part], [r.state_len for r, _, _ in part]
+            # Equal-length rows and states have no padding, so we skip building _row_masks and the DeltaNet padding mask
+            # (with past_key_values, Transformers still constructs its own causal SDPA mask for Lq > 1).
             masks = None if (min(rl) == Lb_p and min(pl) == Sr_p) else _row_masks(
                 torch.tensor(rl, dtype=torch.long, device=device)[:, None],
                 torch.tensor(pl, dtype=torch.long, device=device)[:, None], Sr_p, Lb_p, dtype)
@@ -253,10 +262,34 @@ def _eager_rows(lm, pad_id, rows, out, device, dtype):
 
 
 @torch.no_grad()
+def _run_eager_group(lm, pad_id, requests, g_reqs, at, out, caches, device, dtype):
+    """Run one eager state+row group in its own scope so scratch state caches and layer views drop before the next group."""
+    new = _distinct_new(requests, g_reqs)
+    new_keys = list(new)
+    bc = _eager_states(lm, pad_id, [(new[k][0], new[k][1]) for k in new_keys], device, dtype) if new_keys else None
+    bc_pairs = [layer_tensors(l) for l in bc.layers] if bc is not None else None
+    slot_of = {k: j for j, k in enumerate(new_keys)}
+    made = {k: (bc if len(new_keys) == 1 else _extract_state(lm.config, bc_pairs, j, len(new[k][0]), dtype, device)) if new[k][2] else None
+            for j, k in enumerate(new_keys)}
+    rows = []
+    for i in g_reqs:
+        r = requests[i]
+        if r.cached is None:
+            slot = slot_of[tuple(r.state)]
+            caches[i], pairs = (made[tuple(r.state)] if r.keep else None), bc_pairs
+        else:
+            caches[i], pairs, slot = r.cached, [layer_tensors(l) for l in r.cached.layers], 0
+        offset = at[i]
+        for (ids, pos), picks in zip(r.rows, r.picks):
+            rows.append((_Row(ids, pos, slot, len(r.state), picks, offset), pairs, slot)); offset += len(picks)
+    _eager_rows(lm, pad_id, rows, out, device, dtype)
+
+
+@torch.no_grad()
 def run_batch(lm, pad_id, requests, graphs=None):
     """Cross-request batched serving for hybrid backbones -> (picked hidden states [sum picks, d] fp32; per-request cache
     or None). Passes that fit `graphs` (when present) replay CUDA graphs; longer states/rows and graph-off runs batch
-    eagerly with the same left-padded state and right-aligned row masks within ROW_PASS_TOKENS."""
+    eagerly with the same left-padded state and right-aligned row masks within ROW_PASS_TOKENS and EAGER_MASK_ELEMENTS."""
     at = [0]
     for r in requests: at.append(at[-1] + sum(map(len, r.picks)))
     device, dtype = next(lm.parameters()).device, next(lm.parameters()).dtype
@@ -272,7 +305,7 @@ def run_batch(lm, pad_id, requests, graphs=None):
         for k in new: (short if bucket(len(new[k][0])) <= GRAPH_STATE else long).append(k)
         made = dict(zip(short, graphs.states([new[k] for k in short], bucket(max(len(new[k][0]) for k in short))))) if short else {}
         entry, free = {k: j for j, k in enumerate(short)}, len(short)
-        for sub in length_groups([len(new[k][0]) for k in long], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS):
+        for sub in length_groups([len(new[k][0]) for k in long], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS):
             sub_keys = [long[j] for j in sub]
             bc = _eager_states(lm, pad_id, [(new[k][0], new[k][1]) for k in sub_keys], device, dtype)
             bc_pairs = [layer_tensors(l) for l in bc.layers]
@@ -295,28 +328,8 @@ def run_batch(lm, pad_id, requests, graphs=None):
         graphs.rows(g_rows, out)
         _eager_rows(lm, pad_id, e_rows, out, device, dtype)
 
-    for group in length_groups([len(requests[i].state) for i in eager_ids], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS):
-        g_reqs = [eager_ids[k] for k in group]
-        new = _distinct_new(requests, g_reqs)
-        new_keys = list(new)
-        bc = _eager_states(lm, pad_id, [(new[k][0], new[k][1]) for k in new_keys], device, dtype) if new_keys else None
-        bc_pairs = [layer_tensors(l) for l in bc.layers] if bc is not None else None
-        slot_of = {k: j for j, k in enumerate(new_keys)}
-        made = {k: (bc if len(new_keys) == 1 else _extract_state(lm.config, bc_pairs, j, len(new[k][0]), dtype, device)) if new[k][2] else None
-                for j, k in enumerate(new_keys)}
-        rows = []
-        for i in g_reqs:
-            r = requests[i]
-            if r.cached is None:
-                slot = slot_of[tuple(r.state)]
-                caches[i], pairs = (made[tuple(r.state)] if r.keep else None), bc_pairs
-            else:
-                caches[i], pairs, slot = r.cached, [layer_tensors(l) for l in r.cached.layers], 0
-            offset = at[i]
-            for (ids, pos), picks in zip(r.rows, r.picks):
-                rows.append((_Row(ids, pos, slot, len(r.state), picks, offset), pairs, slot)); offset += len(picks)
-        _eager_rows(lm, pad_id, rows, out, device, dtype)
-        del bc, bc_pairs, rows
+    for group in length_groups([len(requests[i].state) for i in eager_ids], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS, max_mask_elements=EAGER_MASK_ELEMENTS):
+        _run_eager_group(lm, pad_id, requests, [eager_ids[k] for k in group], at, out, caches, device, dtype)
 
     return out, caches
 
@@ -434,12 +447,6 @@ class CudaGraphs:
 
     def stats(self):
         return {"captured": self.captures, "kept": len(self.graphs), "pending": len(self.pending), "failed": len(self.failed)}
-
-    @torch.no_grad()
-    def run(self, requests):
-        """Requests (Request) -> (picked hidden states, float32 [sum of picks, d] in request, row, pick order; per
-        request its state's cache: the cached one, a new one if `keep`, else None)."""
-        return run_batch(self.lm, self.pad_id, requests, graphs=self)
 
     @torch.no_grad()
     def states(self, items, Sb):

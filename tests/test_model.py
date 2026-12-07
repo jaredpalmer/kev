@@ -318,13 +318,13 @@ def test_shared_prefix_matches_rows(device, dtype, monkeypatch):
     assert not failed, failed
 
 
-def test_cuda_graphs_match_eager():
+def test_cuda_graphs_match_eager(monkeypatch):
     """kev.cuda_graphs + kev.fused_qwen35 (CUDA only): the served path (probs_batch) gives the eager bf16 answers up to
-    bf16 noise, first with its new buckets run eagerly and then replayed, for new states (two sharing one) and cached
-    ones (made either way), with more rows than one pass holds, batched >GRAPH_STATE states (equal and variable length,
-    both <=BANK_WIDTH and >BANK_WIDTH), batched >GRAPH_ROW rows (including a request mixing short and long rows), and
-    graph-off CUDA cross-request batching (graphs=None). scripts/serving_bench.py measures the same on 200 records
-    against fp32."""
+    bf16 noise with zero argmax flips, first with its new buckets run eagerly and then replayed, for new states (two
+    sharing one) and cached ones (made either way), with more rows than one pass holds, batched >GRAPH_STATE states
+    (equal and variable length, both <=BANK_WIDTH and >BANK_WIDTH), batched >GRAPH_ROW rows (including a request mixing
+    short and long rows), and graph-off CUDA cross-request batching (graphs=None). scripts/serving_bench.py measures
+    the same on 200 records against fp32."""
     import torch
     if not torch.cuda.is_available(): pytest.skip("needs CUDA")
     from kev.checkpoint import Checkpoint, LoadOptions
@@ -338,23 +338,45 @@ def test_cuda_graphs_match_eager():
     recs.append({"state": "short", "questions": [q, q_long]})
     recs.append({"state": "short two", "questions": [q_long]})
     graphs = m.graphs
+    orig_es, orig_er = cuda_graphs._eager_states, cuda_graphs._eager_rows
+    orig_gs, orig_gr = graphs.states, graphs.rows
+    counts = {"e_states": [], "e_rows": [], "g_states": [], "g_rows": []}
+    monkeypatch.setattr(cuda_graphs, "_eager_states", lambda lm, pad, items, dev, dt: counts["e_states"].append(len(items)) or orig_es(lm, pad, items, dev, dt))
+    monkeypatch.setattr(cuda_graphs, "_eager_rows", lambda lm, pad, rows, out, dev, dt: (counts["e_rows"].append(len(rows)) if rows else None) or orig_er(lm, pad, rows, out, dev, dt))
+    monkeypatch.setattr(graphs, "states", lambda items, Sb: counts["g_states"].append(len(items)) or orig_gs(items, Sb))
+    monkeypatch.setattr(graphs, "rows", lambda rows, out: (counts["g_rows"].append(len(rows)) if rows else None) or orig_gr(rows, out))
+
+    def assert_match(ref, got):
+        for a, b in zip(ref, got):
+            assert (a - b).abs().max() < 0.05 and a.argmax() == b.argmax()
+
     with torch.no_grad():
         encs = [admit(m, tok, rec) for rec in recs + recs[:2]]
         m.graphs = None; refs = [m.probs(e) for e in encs]; eager_prefix = m.prefix(encs[2])
+        for v in counts.values(): v.clear()
         eager_got, eager_caches = m.probs_batch(encs, [None] * len(encs), [True] * len(encs))
+        assert sum(counts["e_states"]) == 8 and len(counts["e_states"]) < 8    # 11 reqs -> 8 distinct states, batched
+        assert sum(counts["e_rows"]) == sum(len(r) for r in refs) and max(counts["e_rows"]) > 1
+        for v in counts.values(): v.clear()
         eager_hits, _ = m.probs_batch(encs, eager_caches, [True] * len(encs))
+        assert counts["e_states"] == [] and sum(counts["e_rows"]) == sum(len(r) for r in refs)
         for ref, ps, hs in zip(refs, eager_got, eager_hits):
-            assert all((a - b).abs().max() < 0.05 for a, b in zip(ref, ps)) and all((a - b).abs().max() < 0.05 for a, b in zip(ref, hs))
+            assert_match(ref, ps); assert_match(ref, hs)
         m.graphs = graphs
         new_prefixes = None
         for _ in range(2):   # first run: new buckets run eagerly; second: replayed
+            for v in counts.values(): v.clear()
             got, new_prefixes = m.probs_batch(encs, [None] * len(encs), [True] * len(encs))
             graphs.capture_pending()
-        cached = list(new_prefixes); cached[2] = eager_prefix                    # cached states, one of them made eagerly
+        assert sum(counts["g_states"]) == 5 and counts["e_states"] == [2, 1]   # 5 short graphed, [k=120+125, k=300] eager
+        assert counts["e_rows"] == [2, 2] and sum(counts["g_rows"]) == sum(len(r) for r in refs) - 4
+        for v in counts.values(): v.clear()
+        cached = list(new_prefixes); cached[2] = eager_prefix                  # cached states, one of them made eagerly
         hits, same = m.probs_batch(encs, cached, [True] * len(encs))
+        assert counts["g_states"] == [] and counts["e_states"] == []
         for ref, ps, hs, p, c in zip(refs, got, hits, new_prefixes, same):
             assert p is not None and c is p or c is eager_prefix
-            assert all((a - b).abs().max() < 0.05 for a, b in zip(ref, ps)) and all((a - b).abs().max() < 0.05 for a, b in zip(ref, hs))
+            assert_match(ref, ps); assert_match(ref, hs)
     assert graphs.captures > 0 and not graphs.pending
 
 
