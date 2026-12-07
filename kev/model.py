@@ -229,10 +229,6 @@ SCORING_INTERFACE = ("encode", "forward", "probs", "probs_and_prefix", "probs_wi
                      "head", "backend", "dtype", "device", "hybrid", "option_isolation", "prefix_min_tokens")
 
 
-EAGER_STATES = 4   # long new states (past the graphed state pass) whose eager prefixes one batched run holds at once: each
-                   # holds its state's keys, values and DeltaNet states (~0.3 GB for 2,200 tokens on Kev-27B)
-
-
 def probs_one(model, enc, prefix, keep):
     """-> (probs, prefix to keep) for one request, on any backend: the question rows on the cached prefix on a hit, one
     pass that also returns the prefix when it is to be kept, the plain pass otherwise."""
@@ -465,31 +461,21 @@ class DecisionModel(nn.Module):
     def probs_batch(self, encs, prefixes, keep):
         """kev.serve's model thread: several requests at once. prefixes[i] is request i's cached state prefix or None;
         keep[i] whether to return its new prefix. -> (probs per request, prefix per request: the cached one, the new one if
-        kept, else None). With CUDA graphs the requests the graphed passes admit run together (kev.cuda_graphs: shared
-        state and row passes; a state too long for the graphed state pass gets its own eager pass first); the rest, and
-        every other backend, one at a time. Rows are independent, so a request's answers do not depend on the batch."""
+        kept, else None). On CUDA a hybrid backbone batches requests together (kev.cuda_graphs.run_batch: CUDA graphs for
+        passes that fit the static buffers, eager batched passes for the rest and when graphs are off); every other backend
+        runs one request at a time. Rows are independent, so a request's answers do not depend on the batch."""
+        if not encs: return [], []
+        if not self.hybrid or (self.graphs is None and not str(self.device).startswith("cuda")):
+            out = [probs_one(self, e, p, k) for e, p, k in zip(encs, prefixes, keep)]
+            return [o[0] for o in out], [o[1] for o in out]
         splits = [rows_of(e) for e in encs]
-        def fits(i, cached):
-            S, _, rows = splits[i]
-            return self.graphs is not None and self.graphs.admits(len(S), [len(r["ids"]) for r in rows], cached)
-        long = {i for i in range(len(encs)) if prefixes[i] is None and not fits(i, False) and fits(i, True)}
-        batched = [i for i in range(len(encs)) if i in long or fits(i, prefixes[i] is not None)]
-        out = {i: probs_one(self, encs[i], prefixes[i], keep[i]) for i in sorted(set(range(len(encs))) - set(batched))}
-        runs, held = [[]], 0   # graphed runs, each holding at most EAGER_STATES long states' eager prefixes at once
-        for i in batched:
-            if i in long and held == EAGER_STATES: runs.append([]); held = 0
-            runs[-1].append(i); held += i in long
-        from .cuda_graphs import Request   # here, not at the top: the HF Space vendors model.py without cuda_graphs.py
-        for run in filter(None, runs):
-            pre = {i: self.prefix(encs[i]) if i in long else prefixes[i] for i in run}
-            X, caches = self.graphs.run([Request(splits[i][0], splits[i][1], [(r["ids"], r["pos"]) for r in splits[i][2]],
-                                                 None if pre[i] is None else pre[i][1], keep[i], [[r["decide"], *r["opts"]] for r in splits[i][2]])
-                                         for i in run])   # per question its picks: the <decide> position, then its options
-            ps = iter(self._readout_many(X, [len(r["opts"]) for i in run for r in splits[i][2]]))
-            for i, cache in zip(run, caches):
-                made = pre[i] if i in long else None if cache is None else (len(splits[i][0]), cache, None)
-                out[i] = [next(ps) for _ in splits[i][2]], prefixes[i] or (made if keep[i] else None)
-        return [out[i][0] for i in range(len(encs))], [out[i][1] for i in range(len(encs))]
+        from .cuda_graphs import Request, run_batch   # here, not at the top: the HF Space vendors model.py without cuda_graphs.py
+        reqs = [Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], None if p is None else p[1], k, [[r["decide"], *r["opts"]] for r in rows])
+                for (S, Sp, rows), p, k in zip(splits, prefixes, keep)]
+        X, caches = run_batch(self.lm, self.pad_id, reqs, graphs=self.graphs)
+        ps = iter(self._readout_many(X, [len(r["opts"]) for _, _, rows in splits for r in rows]))
+        return ([[next(ps) for _ in rows] for _, _, rows in splits],
+                [p or (None if not k or c is None else (len(S), c, None)) for (S, _, _), p, k, c in zip(splits, prefixes, keep, caches)])
 
     def _readout_many(self, X, ks):
         """Probabilities of many questions from their picked hidden states X, laid out per question as its <decide> then

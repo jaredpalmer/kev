@@ -321,9 +321,10 @@ def test_shared_prefix_matches_rows(device, dtype, monkeypatch):
 def test_cuda_graphs_match_eager():
     """kev.cuda_graphs + kev.fused_qwen35 (CUDA only): the served path (probs_batch) gives the eager bf16 answers up to
     bf16 noise, first with its new buckets run eagerly and then replayed, for new states (two sharing one) and cached
-    ones (made either way), with more rows than one pass holds, a state past GRAPH_STATE (its own eager state pass, then
-    batched rows) and a row past GRAPH_ROW (the plain eager path). scripts/serving_bench.py measures the same on 200
-    records against fp32."""
+    ones (made either way), with more rows than one pass holds, batched >GRAPH_STATE states (equal and variable length,
+    both <=BANK_WIDTH and >BANK_WIDTH), batched >GRAPH_ROW rows (including a request mixing short and long rows), and
+    graph-off CUDA cross-request batching (graphs=None). scripts/serving_bench.py measures the same on 200 records
+    against fp32."""
     import torch
     if not torch.cuda.is_available(): pytest.skip("needs CUDA")
     from kev.checkpoint import Checkpoint, LoadOptions
@@ -331,13 +332,19 @@ def test_cuda_graphs_match_eager():
     from kev.model import admit
     tok, m = Checkpoint(KEV_08B).load("cuda", LoadOptions(dtype=torch.bfloat16, cuda_graphs=True, fused=True))
     q = {"instr": "Which team should handle this?", "options": ["returns", "shipping", "billing", "other"], "label": 0}
+    q_long = {**q, "instr": "word " * (cuda_graphs.GRAPH_ROW + 10)}
     recs = [{"state": "Order 4411 arrived late and the box was crushed. Two charges appear on the card." * k, "questions": [q] * n}
-            for k, n in ((1, 1), (1, 3), (4, cuda_graphs.GRAPH_ROWS + 3), (20, 2), (300, 2))]
-    recs.append({"state": "short", "questions": [{**q, "instr": "word " * (cuda_graphs.GRAPH_ROW + 10)}]})
+            for k, n in ((1, 1), (1, 3), (4, cuda_graphs.GRAPH_ROWS + 3), (20, 2), (120, 2), (125, 2), (300, 2))]
+    recs.append({"state": "short", "questions": [q, q_long]})
+    recs.append({"state": "short two", "questions": [q_long]})
     graphs = m.graphs
     with torch.no_grad():
         encs = [admit(m, tok, rec) for rec in recs + recs[:2]]
         m.graphs = None; refs = [m.probs(e) for e in encs]; eager_prefix = m.prefix(encs[2])
+        eager_got, eager_caches = m.probs_batch(encs, [None] * len(encs), [True] * len(encs))
+        eager_hits, _ = m.probs_batch(encs, eager_caches, [True] * len(encs))
+        for ref, ps, hs in zip(refs, eager_got, eager_hits):
+            assert all((a - b).abs().max() < 0.05 for a, b in zip(ref, ps)) and all((a - b).abs().max() < 0.05 for a, b in zip(ref, hs))
         m.graphs = graphs
         new_prefixes = None
         for _ in range(2):   # first run: new buckets run eagerly; second: replayed

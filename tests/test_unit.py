@@ -444,6 +444,191 @@ def test_graph_buckets_and_length_groups():
     assert cost(length_groups(lengths, 4), lengths) == min(cost(g, lengths) for g in splits if all(len(x) <= 4 for x in g))
 
 
+def test_length_groups_eager_max_tokens():
+    """Eager length_groups (max_tokens set) drops power-of-two buckets, merges near-equal lengths while padding stays
+    under PASS_TOKENS, enforces n * max(L) <= max_tokens (except a single over-budget item alone), and is optimal."""
+    import itertools
+    from kev.cuda_graphs import PASS_TOKENS, length_groups
+    from kev.model import ROW_PASS_TOKENS
+    assert length_groups([2200, 2201], 16, max_tokens=ROW_PASS_TOKENS) == [[0, 1]]           # 1-token pad < PASS_TOKENS: merges
+    assert length_groups([2000, 2300], 16, max_tokens=ROW_PASS_TOKENS) == [[0], [1]]         # 300-token pad > PASS_TOKENS: splits
+    groups = length_groups([2200] * 8, 16, max_tokens=ROW_PASS_TOKENS)
+    assert len(groups) == 2 and all(len(g) == 1 or len(g) * 2200 <= ROW_PASS_TOKENS for g in groups)
+    assert length_groups([ROW_PASS_TOKENS + 500], 16, max_tokens=ROW_PASS_TOKENS) == [[0]]   # over-budget item alone still runs
+    assert length_groups([2000, ROW_PASS_TOKENS + 500], 16, max_tokens=ROW_PASS_TOKENS) == [[0], [1]]
+    cost = lambda gs, L: sum(PASS_TOKENS + len(g) * max(L[i] for i in g) for g in gs)
+    lengths = [17, 900, 33, 250, 41, 64, 120, 300, 18, 75]
+    order = sorted(range(len(lengths)), key=lengths.__getitem__)
+    splits = [[order[a:b] for a, b in zip((0, *cuts), (*cuts, len(order)))]
+              for k in range(len(order)) for cuts in itertools.combinations(range(1, len(order)), k)]
+    legal = [g for g in splits if all(len(x) <= 4 and (len(x) == 1 or len(x) * max(lengths[i] for i in x) <= 600) for x in g)]
+    assert cost(length_groups(lengths, 4, max_tokens=600), lengths) == min(cost(g, lengths) for g in legal)
+
+
+def test_run_batch_matches_probs_one_and_preserves_cache(tiny_model, monkeypatch):
+    """kev.cuda_graphs.run_batch with graphs=None on a real tiny hybrid backbone matches single-request probs_one across
+    equal/variable/duplicate/cached states and tight ROW_PASS_TOKENS splits, keeps cached prefix tensors bit-identical
+    (including single-row DeltaNet passes), and isolates requests from their batchmates."""
+    import kev.cuda_graphs as cg
+    from kev.model import rows_of
+    tok, m = tiny_model
+    q_short = {"instr": "angry", "options": ["billing", "shipping"], "label": 0}
+    q_med = {"instr": "which team is the customer", "options": ["billing", "shipping", "refund"], "label": 0}
+    recs = [
+        {"state": "the customer is charged twice", "questions": [q_short, q_med]},
+        {"state": "angry shipping refund billing team", "questions": [q_short, q_short]},
+        {"state": "the customer is charged twice", "questions": [q_med]},                       # duplicate of recs[0]
+        {"state": "the customer is charged twice billing shipping refund angry", "questions": [q_med, q_short]},
+        {"state": "shipping refund billing angry customer charged twice it is", "questions": [q_short]},
+        {"state": "which team is the customer charged twice billing refund", "questions": [q_short, q_med]},
+    ]
+    encs = [m.encode(tok, r) for r in recs]
+    with torch.no_grad():
+        refs = [m.probs(e) for e in encs]
+        cached5 = m.prefix(encs[5])[1]
+        snap = [(a.clone(), b.clone()) for a, b in (cg.layer_tensors(l) for l in cached5.layers)]
+
+        def run(encs_in, caches_in, keeps_in):
+            splits = [rows_of(e) for e in encs_in]
+            reqs = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], c, k, [[r["decide"], *r["opts"]] for r in rows])
+                    for (S, Sp, rows), c, k in zip(splits, caches_in, keeps_in)]
+            X, out_caches = cg.run_batch(m.lm, m.pad_id, reqs, graphs=None)
+            ps = iter(m._readout_many(X, [len(r["opts"]) for _, _, rows in splits for r in rows]))
+            return [[next(ps) for _ in rows] for _, _, rows in splits], out_caches
+
+        keeps = [True, False, False, True, True, True]
+        got, out_caches = run(encs, [None, None, None, None, None, cached5], keeps)
+        assert out_caches[1] is None and out_caches[2] is None and out_caches[5] is cached5
+        for ref, ps in zip(refs, got):
+            assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, ps))
+        for (a0, b0), (a1, b1) in zip(snap, (cg.layer_tensors(l) for l in cached5.layers)):
+            assert torch.equal(a0, a1) and torch.equal(b0, b1)
+
+        # reuse returned caches under a tight ROW_PASS_TOKENS budget that forces single-row passes (N == 1 clone guard)
+        monkeypatch.setattr(cg, "ROW_PASS_TOKENS", 1)
+        got2, _ = run([encs[0], encs[3], encs[5]], [out_caches[0], out_caches[3], cached5], [True, True, True])
+        for ref, ps in zip([refs[0], refs[3], refs[5]], got2):
+            assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, ps))
+        for (a0, b0), (a1, b1) in zip(snap, (cg.layer_tensors(l) for l in cached5.layers)):
+            assert torch.equal(a0, a1) and torch.equal(b0, b1)
+
+        # cross-request isolation: swapping a batchmate does not move another request's probabilities
+        alt = list(encs); alt[1] = m.encode(tok, {"state": "refund shipping angry " * 4, "questions": [q_med]})
+        got3, _ = run(alt, [None] * len(alt), [False] * len(alt))
+        for i in (0, 3, 4):
+            assert all((a - b).abs().max() < 1e-5 for a, b in zip(got[i], got3[i]))
+
+
+def test_run_batch_routing_dispatch_and_oom_cleanup(tiny_model, monkeypatch):
+    """Mixed short/long batches route short states & rows to graphs, batch >GRAPH_STATE states and >GRAPH_ROW rows
+    eagerly (without evicting short sibling rows), batch >BANK_WIDTH states without touching graphs, dispatch CUDA
+    graphs=None to run_batch while keeping CPU/non-hybrid on probs_one, and release state caches if a row pass OOMs."""
+    import gc, weakref
+    from transformers import DynamicCache
+    import kev.cuda_graphs as cg
+    import kev.model as M
+    tok, m = tiny_model
+    q_short = {"instr": "angry", "options": ["billing", "refund"], "label": 0}
+    q_long = {"instr": "which team is the customer charged twice " * 3, "options": ["billing", "shipping"], "label": 0}
+    recs = [
+        {"state": "the customer is angry", "questions": [q_short]},                            # <= GRAPH_STATE, short row
+        {"state": "the customer is charged twice " * 4, "questions": [q_short]},               # GRAPH_STATE < S <= BANK_WIDTH
+        {"state": "shipping refund billing angry it " * 4, "questions": [q_short]},            # distinct medium state
+        {"state": "the customer is charged twice " * 4, "questions": [q_short]},               # duplicate medium state
+        {"state": "billing refund", "questions": [q_short, q_long]},                           # short state, mixed short+long rows
+        {"state": "the customer is charged twice " * 8, "questions": [q_short]},               # > BANK_WIDTH
+        {"state": "shipping refund billing angry it " * 8, "questions": [q_short]},            # > BANK_WIDTH
+    ]
+    encs = [m.encode(tok, r) for r in recs]
+    splits = [M.rows_of(e) for e in encs]
+    s_lens = [len(S) for S, _, _ in splits]
+    r_short, r_long = len(splits[4][2][0]["ids"]), len(splits[4][2][1]["ids"])
+    monkeypatch.setattr(cg, "GRAPH_STATE", 16)
+    monkeypatch.setattr(cg, "GRAPH_ROW", 16)
+    monkeypatch.setattr(cg, "BANK_WIDTH", 32)
+    monkeypatch.setattr(cg, "GRAPH_STATES", 8)
+    monkeypatch.setattr(cg, "GRAPH_ROWS", 8)
+    monkeypatch.setattr(cg, "ROW_PASS_TOKENS", 256)
+    assert cg.bucket(s_lens[0]) <= cg.GRAPH_STATE and cg.bucket(s_lens[4]) <= cg.GRAPH_STATE
+    assert cg.GRAPH_STATE < s_lens[1] <= cg.BANK_WIDTH and cg.GRAPH_STATE < s_lens[2] <= cg.BANK_WIDTH
+    assert s_lens[5] > cg.BANK_WIDTH and s_lens[6] > cg.BANK_WIDTH
+    assert cg.bucket(r_short) <= cg.GRAPH_ROW < cg.bucket(r_long)
+
+    orig_states, orig_rows = cg._eager_states, cg._eager_rows
+    calls = {"g_states": [], "g_load": [], "g_rows": [], "e_states": [], "e_rows": []}
+    device, dtype = next(m.lm.parameters()).device, next(m.lm.parameters()).dtype
+    probe = DynamicCache(config=m.lm.config)
+    with torch.no_grad():
+        m.lm(input_ids=torch.full((1, 4), m.pad_id, device=device), past_key_values=probe, use_cache=True)
+
+    class FakeGraphs:
+        def __init__(self):
+            self.lm, self.pad_id, self.device, self.dtype = m.lm, m.pad_id, device, dtype
+            self.bank = cg.Buffers(probe, cg.GRAPH_STATES * cg.BANK_WIDTH, cg.GRAPH_STATES, device)
+            self.bank_views = self.bank.views(cg.GRAPH_STATES, cg.BANK_WIDTH)
+        def states(self, items, Sb):
+            calls["g_states"].append(len(items))
+            bc = orig_states(self.lm, self.pad_id, [(ids, pos) for ids, pos, _ in items], device, dtype)
+            for j, (ids, _, _) in enumerate(items):
+                cg.CudaGraphs.load_state(self, j, bc, len(ids), slot=j)
+            return [cg._extract_state(self.lm.config, self.bank_views, j, len(ids), dtype, device) if keep else None
+                    for j, (ids, _, keep) in enumerate(items)]
+        def load_state(self, entry, cache, S, slot=0):
+            calls["g_load"].append((entry, S, slot))
+            cg.CudaGraphs.load_state(self, entry, cache, S, slot=slot)
+        def rows(self, rows, out):
+            if rows:
+                calls["g_rows"].append(len(rows))
+                orig_rows(self.lm, self.pad_id, [(r, self.bank_views, r.entry) for r in rows], out, device, dtype)
+
+    monkeypatch.setattr(cg, "_eager_states", lambda lm, pad, items, dev, dt: calls["e_states"].append(len(items)) or orig_states(lm, pad, items, dev, dt))
+    monkeypatch.setattr(cg, "_eager_rows", lambda lm, pad, rows, out, dev, dt: (calls["e_rows"].append(len(rows)) if rows else None) or orig_rows(lm, pad, rows, out, dev, dt))
+
+    with torch.no_grad():
+        refs = [m.probs(e) for e in encs]
+        reqs = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], None, True, [[r["decide"], *r["opts"]] for r in rows])
+                for S, Sp, rows in splits]
+        X, caches = cg.run_batch(m.lm, m.pad_id, reqs, graphs=FakeGraphs())
+        ps = iter(m._readout_many(X, [len(r["opts"]) for _, _, rows in splits for r in rows]))
+        got = [[next(ps) for _ in rows] for _, _, rows in splits]
+    for ref, p in zip(refs, got):
+        assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, p))
+    assert sum(calls["g_states"]) == 2                     # the two short states ("short", "mix")
+    assert calls["e_states"] == [2, 2]                     # [2 distinct medium states (deduped), 2 >BANK_WIDTH states]
+    assert sum(calls["g_rows"]) == 5                       # short rows of reqs 0,1,2,3 + short sibling of req 4
+    assert calls["e_rows"] == [1, 2]                       # [only the long row of req 4, the 2 >BANK_WIDTH rows]
+    assert all(c is not None for c in caches)
+
+    # probs_batch dispatch: CPU and non-hybrid stay on probs_one; CUDA hybrid with graphs=None delegates to run_batch
+    seen = []
+    monkeypatch.setattr(M, "probs_one", lambda self, e, p, k: seen.append("one") or ([torch.tensor([0.5, 0.5])], None))
+    monkeypatch.setattr(cg, "run_batch", lambda lm, pad, reqs, graphs=None: seen.append(("batch", graphs)) or (torch.zeros(len(reqs) * 3, m.lm.config.hidden_size), [None] * len(reqs)))
+    monkeypatch.setattr(m, "_readout_many", lambda X, ks: [torch.tensor([0.5] * k) for k in ks])
+    m.probs_batch([encs[0]], [None], [False])
+    assert seen == ["one"]
+    seen.clear(); monkeypatch.setattr(m, "device", "cuda")
+    m.probs_batch([encs[0]], [None], [False])
+    assert seen == [("batch", None)]
+    seen.clear(); monkeypatch.setattr(m, "hybrid", False)
+    m.probs_batch([encs[0]], [None], [False])
+    assert seen == ["one"]
+
+    # OOM during eager row pass releases the state cache created in run_batch
+    monkeypatch.undo()
+    cache_refs = []
+    def tracked_states(lm, pad, items, dev, dt):
+        c = orig_states(lm, pad, items, dev, dt); cache_refs.append(weakref.ref(c)); return c
+    def boom_rows(*a, **kw): raise torch.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(cg, "_eager_states", tracked_states)
+    monkeypatch.setattr(cg, "_eager_rows", boom_rows)
+    req_oom = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], None, True, [[r["decide"], *r["opts"]] for r in rows])
+               for S, Sp, rows in splits[:2]]
+    with pytest.raises(torch.OutOfMemoryError):
+        cg.run_batch(m.lm, m.pad_id, req_oom, graphs=None)
+    gc.collect()
+    assert len(cache_refs) == 1 and cache_refs[0]() is None
+
+
 def test_rows_hidden_replicates_cache_without_changing_prefix(monkeypatch):
     import kev.model as M
 

@@ -41,6 +41,8 @@ import torch
 from transformers import DynamicCache
 from transformers.cache_utils import DynamicLayer, LinearAttentionLayer
 
+from .model import ROW_PASS_TOKENS
+
 # Limits of the graphed passes (not the model's context: that is kev.model.MAX_STATE / SERVE_MAX_STATE)
 GRAPH_TOKENS = 32768   # rows x positions one row pass may hold in the attention buffers (about 1 GB on Kev-4B and 9B)
 GRAPH_STATE = 1024     # longest state bucket the state pass graphs. A longer state pass is compute-bound, and the padding plus
@@ -73,17 +75,21 @@ def count_bucket(n):
     return bucket(n, steps=4, floor=1)
 
 
-def length_groups(lengths, cap):
-    """Indices grouped into padded passes of at most `cap` items, in order of length, computing the fewest tokens: a pass
-    costs its padded size, count_bucket(items) x bucket(longest), but at least PASS_TOKENS (below that, reading the
-    weights dominates). Optimal among groupings of consecutive lengths (dynamic programming; ties keep larger passes)."""
+def length_groups(lengths, cap, max_tokens=None):
+    """Indices grouped into padded passes of at most `cap` items, in order of length, computing the fewest tokens.
+    For CUDA graphs (max_tokens=None): each pass costs max(PASS_TOKENS, count_bucket(items) x bucket(longest)).
+    For eager passes (max_tokens set): exact padding (no buckets), a fixed PASS_TOKENS weight-read cost per pass (so
+    consecutive items merge while their padding stays under PASS_TOKENS), and at most max_tokens per pass (or one
+    over-budget item alone). Optimal among groupings of consecutive lengths (ties keep larger passes)."""
     order = sorted(range(len(lengths)), key=lengths.__getitem__)
-    padded = [bucket(lengths[i]) for i in order]
-    counts = [0] + [count_bucket(n) for n in range(1, cap + 1)]
+    padded = [lengths[i] if max_tokens else bucket(lengths[i]) for i in order]
+    counts = None if max_tokens else [0] + [count_bucket(n) for n in range(1, cap + 1)]
     best, cut = [0] + [float("inf")] * len(order), [0] * (len(order) + 1)
     for j in range(1, len(order) + 1):
         for i in range(max(0, j - cap), j):
-            cost = best[i] + max(PASS_TOKENS, counts[j - i] * padded[j - 1])
+            n, L = j - i, padded[j - 1]
+            if max_tokens and n > 1 and n * L > max_tokens: continue
+            cost = best[i] + (PASS_TOKENS + n * L if max_tokens else max(PASS_TOKENS, counts[n] * L))
             if cost < best[j]: best[j], cut[j] = cost, i
     groups, j = [], len(order)
     while j: groups.append(order[cut[j]:j]); j = cut[j]
@@ -91,7 +97,7 @@ def length_groups(lengths, cap):
 
 
 class Request(NamedTuple):
-    """One request for CudaGraphs.run."""
+    """One request for run_batch / CudaGraphs.run."""
     state: list        # the state's token ids
     positions: list    # and their position ids
     rows: list         # its question rows, [(token ids, position ids)]
@@ -141,6 +147,178 @@ def is_attention(layer):
 def layer_tensors(layer):
     """The two tensors a prefix-cache layer holds: attention keys/values, or DeltaNet conv/recurrent states."""
     return (layer.keys, layer.values) if is_attention(layer) else (layer.conv_states[0], layer.recurrent_states[0])
+
+
+def _additive_mask(allow, dtype):
+    """Additive attention mask [B, 1, Lq, Lk] from a boolean one [B, Lq, Lk], in `dtype`."""
+    return torch.zeros(allow.shape, dtype=dtype, device=allow.device).masked_fill(~allow, torch.finfo(dtype).min)[:, None]
+
+
+def _state_masks(lens, S, dtype):
+    """Left-padded causal attention mask and DeltaNet token mask for a state pass of width S (lens: [B, 1] int64)."""
+    pad = S - lens
+    i = torch.arange(S, device=lens.device)
+    q, k = i[None, :, None], i[None, None, :]
+    allow = ((k <= q) & (k >= pad[:, :, None])) | (k == q)
+    return {"full_attention": _additive_mask(allow, dtype), "linear_attention": (i[None] >= pad).long()}
+
+
+def _row_masks(rowlen, plen, Sr, Lb, dtype):
+    """Right-aligned state + right-padded causal row masks for a row pass (rowlen, plen: [N, 1] int64)."""
+    q = torch.arange(Lb, device=rowlen.device)[None, :, None]
+    k = torch.arange(Sr + Lb, device=rowlen.device)[None, None, :]
+    allow = ((k < Sr) & (k >= Sr - plen[:, :, None])) | ((k >= Sr) & (k - Sr <= q) & (k - Sr < rowlen[:, :, None])) | (k - Sr == q)
+    return {"full_attention": _additive_mask(allow, dtype), "linear_attention": (torch.arange(Lb, device=rowlen.device)[None] < rowlen).long()}
+
+
+def _extract_state(config, pairs, j, S, dtype, device):
+    """Clone state j (right-aligned, real length S) from per-layer (a, b) tensor pairs into a standalone DynamicCache."""
+    cache = DynamicCache(config=config)
+    for layer, (a, b) in zip(cache.layers, pairs):
+        if is_attention(layer):
+            layer.keys, layer.values = a[j:j + 1, :, a.shape[-2] - S:].clone(), b[j:j + 1, :, b.shape[-2] - S:].clone()
+            layer.dtype, layer.device, layer.is_initialized = dtype, device, True
+        else:
+            set_linear(layer, a[j:j + 1].clone(), b[j:j + 1].clone(), True)
+    return cache
+
+
+def _copy_picks(h, rows, Lb, out, device):
+    """Copy only each row's picked positions from h [N, Lb, d] straight into out [sum picks, d]."""
+    src, dst = zip(*[(n * Lb + p, r.at + j) for n, r in enumerate(rows) for j, p in enumerate(r.picks)])
+    src, dst = torch.tensor([src, dst]).to(device, non_blocking=True)
+    out.index_copy_(0, dst, h.flatten(0, 1).index_select(0, src).float())
+
+
+def _distinct_new(requests, group):
+    """Distinct uncached states in `group` -> {state tuple: (ids, positions, keep)}."""
+    new = {}
+    for i in group:
+        r = requests[i]
+        if r.cached is None:
+            k = tuple(r.state)
+            new[k] = (r.state, r.positions, r.keep or new.get(k, (0, 0, False))[2])
+    return new
+
+
+@torch.no_grad()
+def _eager_states(lm, pad_id, items, device, dtype):
+    """One left-padded eager state pass for items = [(ids, pos), ...]. Equal-length passes skip the explicit mask so
+    SDPA takes causal flash attention. -> DynamicCache with state j right-aligned at slot j."""
+    S = max(len(ids) for ids, _ in items)
+    ids = torch.tensor([[pad_id] * (S - len(x)) + list(x) for x, _ in items], dtype=torch.long, device=device)
+    pos = torch.tensor([[0] * (S - len(p)) + list(p) for _, p in items], dtype=torch.long, device=device)
+    lens = [len(x) for x, _ in items]
+    masks = None if min(lens) == S else _state_masks(torch.tensor(lens, dtype=torch.long, device=device)[:, None], S, dtype)
+    cache = DynamicCache(config=lm.config)
+    lm(input_ids=ids, position_ids=pos, attention_mask=masks, past_key_values=cache, use_cache=True)
+    return cache
+
+
+@torch.no_grad()
+def _eager_rows(lm, pad_id, rows, out, device, dtype):
+    """Batched eager row passes for rows = [(_Row, layer_pairs, slot), ...], grouped by length within ROW_PASS_TOKENS."""
+    if not rows: return
+    for idx in length_groups([len(r.ids) for r, _, _ in rows], GRAPH_ROWS, max_tokens=ROW_PASS_TOKENS):
+        Lb, Sr = max(len(rows[i][0].ids) for i in idx), max(rows[i][0].state_len for i in idx)
+        step = max(1, min(GRAPH_ROWS, ROW_PASS_TOKENS // (Sr + Lb)))
+        for start in range(0, len(idx), step):
+            part = [rows[i] for i in idx[start:start + step]]
+            N = len(part)
+            Lb_p, Sr_p = max(len(r.ids) for r, _, _ in part), max(r.state_len for r, _, _ in part)
+            cache = DynamicCache(config=lm.config)
+            for l_idx, layer in enumerate(cache.layers):
+                if is_attention(layer):
+                    k0, _ = part[0][1][l_idx]
+                    kb = torch.zeros((N, k0.shape[1], Sr_p + Lb_p, k0.shape[3]), dtype=k0.dtype, device=device)
+                    vb = torch.zeros_like(kb)
+                    for n, (r, pairs, slot) in enumerate(part):
+                        ks, vs = pairs[l_idx]
+                        kb[n, :, Sr_p - r.state_len:Sr_p].copy_(ks[slot, :, ks.shape[-2] - r.state_len:])
+                        vb[n, :, Sr_p - r.state_len:Sr_p].copy_(vs[slot, :, vs.shape[-2] - r.state_len:])
+                    cache.layers[l_idx] = BufferKV(kb, vb, Sr_p)
+                else:
+                    # torch.cat always allocates a fresh tensor, so an unfused DeltaNet layer cannot mutate a cached prefix
+                    conv = torch.cat([pairs[l_idx][0][slot:slot + 1] for _, pairs, slot in part], 0)
+                    rec = torch.cat([pairs[l_idx][1][slot:slot + 1] for _, pairs, slot in part], 0)
+                    set_linear(layer, conv, rec, True)
+            ids = torch.tensor([list(r.ids) + [pad_id] * (Lb_p - len(r.ids)) for r, _, _ in part], dtype=torch.long, device=device)
+            pos = torch.tensor([list(r.pos) + [0] * (Lb_p - len(r.pos)) for r, _, _ in part], dtype=torch.long, device=device)
+            rl, pl = [len(r.ids) for r, _, _ in part], [r.state_len for r, _, _ in part]
+            masks = None if (min(rl) == Lb_p and min(pl) == Sr_p) else _row_masks(
+                torch.tensor(rl, dtype=torch.long, device=device)[:, None],
+                torch.tensor(pl, dtype=torch.long, device=device)[:, None], Sr_p, Lb_p, dtype)
+            h = lm(input_ids=ids, position_ids=pos, attention_mask=masks, past_key_values=cache, use_cache=True).last_hidden_state
+            _copy_picks(h, [r for r, _, _ in part], Lb_p, out, device)
+
+
+@torch.no_grad()
+def run_batch(lm, pad_id, requests, graphs=None):
+    """Cross-request batched serving for hybrid backbones -> (picked hidden states [sum picks, d] fp32; per-request cache
+    or None). Passes that fit `graphs` (when present) replay CUDA graphs; longer states/rows and graph-off runs batch
+    eagerly with the same left-padded state and right-aligned row masks within ROW_PASS_TOKENS."""
+    at = [0]
+    for r in requests: at.append(at[-1] + sum(map(len, r.picks)))
+    device, dtype = next(lm.parameters()).device, next(lm.parameters()).dtype
+    out = torch.empty((at[-1], lm.config.hidden_size), dtype=torch.float32, device=device)
+    caches = [None] * len(requests)
+    bank_ids = [i for i, r in enumerate(requests) if graphs is not None and len(r.state) <= BANK_WIDTH]
+    eager_ids = [i for i, r in enumerate(requests) if graphs is None or len(r.state) > BANK_WIDTH]
+
+    for group in length_groups([len(requests[i].state) for i in bank_ids], GRAPH_STATES):
+        g_reqs = [bank_ids[k] for k in group]
+        new = _distinct_new(requests, g_reqs)
+        short, long = [], []
+        for k in new: (short if bucket(len(new[k][0])) <= GRAPH_STATE else long).append(k)
+        made = dict(zip(short, graphs.states([new[k] for k in short], bucket(max(len(new[k][0]) for k in short))))) if short else {}
+        entry, free = {k: j for j, k in enumerate(short)}, len(short)
+        for sub in length_groups([len(new[k][0]) for k in long], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS):
+            sub_keys = [long[j] for j in sub]
+            bc = _eager_states(lm, pad_id, [(new[k][0], new[k][1]) for k in sub_keys], device, dtype)
+            bc_pairs = [layer_tensors(l) for l in bc.layers]
+            for j, k in enumerate(sub_keys):
+                e, free = free, free + 1
+                entry[k] = e
+                graphs.load_state(e, bc, len(new[k][0]), slot=j)
+                made[k] = (bc if len(sub_keys) == 1 else _extract_state(lm.config, bc_pairs, j, len(new[k][0]), dtype, device)) if new[k][2] else None
+            del bc, bc_pairs
+        g_rows, e_rows = [], []
+        for i in g_reqs:
+            r = requests[i]
+            if r.cached is None: e, caches[i] = entry[tuple(r.state)], (made[tuple(r.state)] if r.keep else None)
+            else: e, free, caches[i] = free, free + 1, r.cached; graphs.load_state(e, r.cached, len(r.state))
+            offset = at[i]
+            for (ids, pos), picks in zip(r.rows, r.picks):
+                row = _Row(ids, pos, e, len(r.state), picks, offset); offset += len(picks)
+                if bucket(len(ids)) <= GRAPH_ROW: g_rows.append(row)
+                else: e_rows.append((row, graphs.bank_views, e))
+        graphs.rows(g_rows, out)
+        _eager_rows(lm, pad_id, e_rows, out, device, dtype)
+
+    for group in length_groups([len(requests[i].state) for i in eager_ids], GRAPH_STATES, max_tokens=ROW_PASS_TOKENS):
+        g_reqs = [eager_ids[k] for k in group]
+        new = _distinct_new(requests, g_reqs)
+        new_keys = list(new)
+        bc = _eager_states(lm, pad_id, [(new[k][0], new[k][1]) for k in new_keys], device, dtype) if new_keys else None
+        bc_pairs = [layer_tensors(l) for l in bc.layers] if bc is not None else None
+        slot_of = {k: j for j, k in enumerate(new_keys)}
+        made = {k: (bc if len(new_keys) == 1 else _extract_state(lm.config, bc_pairs, j, len(new[k][0]), dtype, device)) if new[k][2] else None
+                for j, k in enumerate(new_keys)}
+        rows = []
+        for i in g_reqs:
+            r = requests[i]
+            if r.cached is None:
+                slot = slot_of[tuple(r.state)]
+                caches[i], pairs = (made[tuple(r.state)] if r.keep else None), bc_pairs
+            else:
+                caches[i], pairs, slot = r.cached, [layer_tensors(l) for l in r.cached.layers], 0
+            offset = at[i]
+            for (ids, pos), picks in zip(r.rows, r.picks):
+                rows.append((_Row(ids, pos, slot, len(r.state), picks, offset), pairs, slot)); offset += len(picks)
+        _eager_rows(lm, pad_id, rows, out, device, dtype)
+        del bc, bc_pairs, rows
+
+    return out, caches
 
 
 class Buffers:
@@ -195,13 +373,8 @@ class CudaGraphs:
             else: set_linear(layer, *v, previous)
         return cache
 
-    def _mask(self, allow):
-        """Additive attention mask [B, 1, Lq, Lk] from a boolean one [B, Lq, Lk], in the backbone's dtype."""
-        return torch.zeros(allow.shape, dtype=self.dtype, device=self.device).masked_fill(~allow, torch.finfo(self.dtype).min)[:, None]
-
-    def _forward(self, ids, pos, full_mask, linear_mask, cache):
-        return self.lm(input_ids=ids, position_ids=pos, attention_mask={"full_attention": full_mask, "linear_attention": linear_mask},
-                       past_key_values=cache, use_cache=True).last_hidden_state
+    def _forward(self, ids, pos, masks, cache):
+        return self.lm(input_ids=ids, position_ids=pos, attention_mask=masks, past_key_values=cache, use_cache=True).last_hidden_state
 
     def _replay(self, key, body, rows):
         """One pass for `key` on `rows` (token ids, positions, lengths, indices; int64): the graph's replay, or body() run
@@ -262,41 +435,11 @@ class CudaGraphs:
     def stats(self):
         return {"captured": self.captures, "kept": len(self.graphs), "pending": len(self.pending), "failed": len(self.failed)}
 
-    # Serving: which requests the graphed passes take, and one batch of them
-
-    @staticmethod
-    def admits(state_len, row_lens, cached):
-        """Whether a request's passes fit the graphed passes: its rows, and its state (a new one runs the graphed state
-        pass; a cached one only has to fit the bank)."""
-        return bucket(max(row_lens)) <= GRAPH_ROW and (state_len <= BANK_WIDTH if cached else bucket(state_len) <= GRAPH_STATE)
-
     @torch.no_grad()
     def run(self, requests):
-        """Admitted requests (Request) -> (their picked hidden states, float32 [sum of picks, d] in request, row, pick
-        order; per request its state's cache: the cached one, a new one if `keep`, else None). States grouped by length
-        (length_groups) share a state pass (identical states once); each request takes one bank entry, so at most GRAPH_STATES per group.
-        Every row pass writes its picks straight to their place in the output."""
-        at = [0]
-        for r in requests: at.append(at[-1] + sum(map(len, r.picks)))
-        out = torch.empty((at[-1], self.lm.config.hidden_size), dtype=torch.float32, device=self.device)
-        caches = [None] * len(requests)
-        for group in length_groups([len(r.state) for r in requests], GRAPH_STATES):
-            new = {}                                                 # distinct new states of the group -> (ids, positions, keep)
-            for i in group:
-                r = requests[i]
-                if r.cached is None: new[tuple(r.state)] = (r.state, r.positions, r.keep or new.get(tuple(r.state), (0, 0, False))[2])
-            made = dict(zip(new, self.states(list(new.values()), bucket(max(map(len, new)))))) if new else {}
-            entry = {S: j for j, S in enumerate(new)}                # cached states go into the entries after the new ones
-            rows, free = [], len(new)
-            for i in group:                                          # after the state pass: its padded entries are written
-                r = requests[i]
-                if r.cached is None: e, caches[i] = entry[tuple(r.state)], made[tuple(r.state)]
-                else: e, free, caches[i] = free, free + 1, r.cached; self.load_state(e, r.cached, len(r.state))
-                offset = at[i]
-                for (ids, pos), picks in zip(r.rows, r.picks):
-                    rows.append(_Row(ids, pos, e, len(r.state), picks, offset)); offset += len(picks)
-            self.rows(rows, out)
-        return out, caches
+        """Requests (Request) -> (picked hidden states, float32 [sum of picks, d] in request, row, pick order; per
+        request its state's cache: the cached one, a new one if `keep`, else None)."""
+        return run_batch(self.lm, self.pad_id, requests, graphs=self)
 
     @torch.no_grad()
     def states(self, items, Sb):
@@ -306,36 +449,22 @@ class CudaGraphs:
         Nb = count_bucket(len(items))
 
         def body(buf):   # buf rows = [ids | positions | real length], left-padded
-            pad = Sb - buf[:, 2 * Sb:]
-            i = torch.arange(Sb, device=self.device)
-            q, k = i[None, :, None], i[None, None, :]
-            allow = ((k <= q) & (k >= pad[:, :, None])) | (k == q)
             views = [(a[:Nb, :, BANK_WIDTH - Sb:], b[:Nb, :, BANK_WIDTH - Sb:]) if attention else (a[:Nb], b[:Nb])
                      for (attention, *_), (a, b) in zip(self.bank.slots, self.bank_views)]
-            self._forward(buf[:, :Sb], buf[:, Sb:2 * Sb], self._mask(allow), (i[None] >= pad).long(), self._cache(views, 0, False))
+            self._forward(buf[:, :Sb], buf[:, Sb:2 * Sb], _state_masks(buf[:, 2 * Sb:], Sb, self.dtype), self._cache(views, 0, False))
 
         rows = [[self.pad_id] * (Sb - len(ids)) + list(ids) + [0] * (Sb - len(ids)) + list(pos) + [len(ids)] for ids, pos, _ in items]
         self._replay(("states", Nb, Sb), body, rows + [[self.pad_id] * Sb + [0] * Sb + [0]] * (Nb - len(items)))
-        out = []   # a cache for each kept state: its own copy of the bank entry (the bank belongs to the next pass)
-        for j, (ids, _, keep) in enumerate(items):
-            if not keep: out.append(None); continue
-            cache, S = DynamicCache(config=self.lm.config), len(ids)
-            for layer, (a, b) in zip(cache.layers, self.bank_views):
-                if is_attention(layer):
-                    layer.keys, layer.values = a[j:j + 1, :, BANK_WIDTH - S:].clone(), b[j:j + 1, :, BANK_WIDTH - S:].clone()
-                    layer.dtype, layer.device, layer.is_initialized = self.dtype, self.device, True
-                else:
-                    set_linear(layer, a[j:j + 1].clone(), b[j:j + 1].clone(), True)
-            out.append(cache)
-        return out
+        return [_extract_state(self.lm.config, self.bank_views, j, len(ids), self.dtype, self.device) if keep else None
+                for j, (ids, _, keep) in enumerate(items)]
 
     @torch.no_grad()
-    def load_state(self, entry, cache, S):
-        """Copy a cached state (a DynamicCache of S <= BANK_WIDTH tokens, from either path) into bank entry `entry`."""
+    def load_state(self, entry, cache, S, slot=0):
+        """Copy state `slot` (length S <= BANK_WIDTH, right-aligned) from a DynamicCache into bank entry `entry`."""
         for layer, v in zip(cache.layers, self.bank_views):
             for buf, t in zip(v, layer_tensors(layer)):
-                if is_attention(layer): buf[entry, :, BANK_WIDTH - S:].copy_(t[0, :, t.shape[-2] - S:])
-                else: buf[entry].copy_(t[0])
+                if is_attention(layer): buf[entry, :, BANK_WIDTH - S:].copy_(t[slot, :, t.shape[-2] - S:])
+                else: buf[entry].copy_(t[slot])
 
     def rows(self, rows, out):
         """Row passes for question rows (_Row), each continuing its state in the bank; each row's picked hidden states land
@@ -347,10 +476,7 @@ class CudaGraphs:
             group = max(n for n in range(1, group + 1) if count_bucket(n) <= group)   # the most rows whose padded count fits
             for start in range(0, len(idx), group):
                 part = [rows[i] for i in idx[start:start + group]]
-                h = self._row_pass(part, Sr, Lb)
-                src, dst = zip(*[(n * Lb + p, r.at + j) for n, r in enumerate(part) for j, p in enumerate(r.picks)])
-                src, dst = torch.tensor([src, dst]).to(self.device, non_blocking=True)
-                out.index_copy_(0, dst, h.flatten(0, 1).index_select(0, src).float())   # only the wanted positions leave the pass buffer
+                _copy_picks(self._row_pass(part, Sr, Lb), part, Lb, out, self.device)
 
     def _row_pass(self, rows, Sr, Lb):
         """One row pass; -> the pass buffer [rows, Lb, d] (valid until the next pass)."""
@@ -364,11 +490,7 @@ class CudaGraphs:
                 for d, s in zip(dst, src):
                     if attention: d[:, :, :Sr].copy_(s[:, :, BANK_WIDTH - Sr:].index_select(0, entry))
                     else: d.copy_(s.index_select(0, entry))
-            q = torch.arange(Lb, device=self.device)[None, :, None]
-            k = torch.arange(T, device=self.device)[None, None, :]
-            allow = ((k < Sr) & (k >= Sr - plen[:, :, None])) | ((k >= Sr) & (k - Sr <= q) & (k - Sr < rowlen[:, :, None])) | (k - Sr == q)
-            linear = (torch.arange(Lb, device=self.device)[None] < rowlen).long()
-            hidden.copy_(self._forward(buf[:, :Lb], buf[:, Lb:2 * Lb], self._mask(allow), linear, self._cache(views, Sr, True)))
+            hidden.copy_(self._forward(buf[:, :Lb], buf[:, Lb:2 * Lb], _row_masks(rowlen, plen, Sr, Lb, self.dtype), self._cache(views, Sr, True)))
 
         uploads = [list(r.ids) + [self.pad_id] * (Lb - len(r.ids)) + list(r.pos) + [0] * (Lb - len(r.pos)) + [len(r.ids), r.state_len, r.entry] for r in rows]
         self._replay(("rows", Nb, Lb, Sr), body, uploads + [[self.pad_id] * Lb + [0] * Lb + [0, 0, 0]] * (Nb - len(rows)))
