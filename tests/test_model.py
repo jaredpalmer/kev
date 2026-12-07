@@ -368,7 +368,7 @@ def test_cuda_graphs_match_eager(monkeypatch):
             for v in counts.values(): v.clear()
             got, new_prefixes = m.probs_batch(encs, [None] * len(encs), [True] * len(encs))
             graphs.capture_pending()
-        assert sum(counts["g_states"]) == 5 and counts["e_states"] == [2, 1]   # 5 short graphed, [k=120+125, k=300] eager
+        assert counts["g_states"] == [3, 2, 1] and counts["e_states"] == [2, 1]   # 3 graphed groups ([2,3,22], [22,82], [402]), [k=120+125, k=300] eager
         assert counts["e_rows"] == [2, 2] and sum(counts["g_rows"]) == sum(len(r) for r in refs) - 4
         for v in counts.values(): v.clear()
         cached = list(new_prefixes); cached[2] = eager_prefix                  # cached states, one of them made eagerly
