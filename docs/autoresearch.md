@@ -11,7 +11,7 @@ A session hill-climbs and confirms under registered rules and leaves a record Ja
 
 Spend the first 30 minutes reading, not launching.
 
-1. `AGENTS.md`, all of it (commands, frozen suites, canonical homes, Modal settings).
+1. `AGENTS.md` and `docs/agents-reference.md`, all of both (commands, frozen suites, canonical homes, Modal settings).
 2. `PLAN.md`: where we stand, what we have learned, the standing rules, the data policy and Next. For a finding you want to
    build on, read its evidence in the archive: `git show research-archive-2026-09-24:PLAN.md`.
 3. The skills in `.agents/skills/`: `kev-modal-study` (launching, watching and pulling GPU work; read its Gotchas),
