@@ -55,7 +55,7 @@ CAUSAL_CONV1D = "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1
 image = (
     modal.Image.debian_slim(python_version="3.13")
     .apt_install("git")
-    .uv_sync(uv_project_dir=str(ROOT), groups=["dev"], extras=["serve"], frozen=False, extra_options="--locked")   # includes pytest for gpu_tests
+    .uv_sync(uv_project_dir=str(ROOT), groups=[], extras=["serve"], frozen=False, extra_options="--locked --no-dev")
     # Gated DeltaNet kernels for the Qwen3.5 hybrid backbones (transformers falls back to slow reference code without them)
     # fla refuses its gated chunk backward on Hopper with Triton 3.4-3.7.0 (incorrect results, fla#640); torch 2.8 pins 3.4
     .uv_pip_install("flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0", extra_options="--no-deps")
@@ -63,6 +63,7 @@ image = (
     # importable and a PyTorch conv otherwise; the prebuilt wheel matches the image's torch 2.8 / CUDA 12 / Python 3.13.
     # --no-deps: resolving its torch requirement would put back torch's pinned triton 3.4, which fla refuses on Hopper
     .uv_pip_install(CAUSAL_CONV1D, extra_options="--no-deps")
+    .uv_pip_install("pytest==9.1.1", "iniconfig==2.3.0", "pluggy==1.6.0", "pygments==2.21.0", extra_options="--no-deps")   # gpu_tests
     .env(worker_environment(APP_NAME, GPU, os.environ.get("KEV_HF_SECRET")))
     .add_local_python_source("kev")
     .add_local_file(ROOT / "uv.lock", "/root/uv.lock")

@@ -34,32 +34,33 @@ def test_modal_image_uses_locked_dependencies_and_pinned_kernel_overlay(path):
     image = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name) and target.id == "image" for target in node.targets))
     layers = [node for node in ast.walk(image) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
-    overlays = [layer for layer in layers if layer.func.attr == "uv_pip_install"
-                and not (path == "modal_app.py" and len(layer.args) == 1
-                         and isinstance(layer.args[0], ast.Name) and layer.args[0].id == "CAUSAL_CONV1D")]
-    assert len(overlays) == 1, "Only the CUDA kernel overlay may install packages outside the lock"
-    overlay, = overlays
-    pins = {ast.literal_eval(arg) for arg in overlay.args}
-    assert pins == {"flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0"}
-    assert any(kw.arg == "extra_options" and ast.literal_eval(kw.value) == "--no-deps" for kw in overlay.keywords)
     locked = {pkg["name"]: pkg["version"] for pkg in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]}
-    for pin in pins:
-        package, version = pin.split("==")
-        # The CUDA overlay intentionally replaces the Triton that torch 2.8 installs from the lock.
-        if package in locked and package != "triton":
-            assert version == locked[package]
+    kernel_pins = {"flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0"}
+    installs = [layer for layer in layers if layer.func.attr == "uv_pip_install"]
     if path == "modal_app.py":
         sync, = [layer for layer in layers if layer.func.attr == "uv_sync"]
         options = {kw.arg: ast.literal_eval(kw.value) for kw in sync.keywords if kw.arg != "uv_project_dir"}
-        assert options["extras"] == ["serve"] and options["groups"] == ["dev"]
-        assert options["frozen"] is False and "--locked" in shlex.split(options["extra_options"])
+        assert options["extras"] == ["serve"] and options["groups"] == []
+        assert options["frozen"] is False and {"--locked", "--no-dev"} <= set(shlex.split(options["extra_options"]))
+        assert all(any(kw.arg == "extra_options" and ast.literal_eval(kw.value) == "--no-deps"
+                       for kw in layer.keywords) for layer in installs)
+        pins = {ast.literal_eval(arg) for layer in installs for arg in layer.args
+                if not (isinstance(arg, ast.Name) and arg.id == "CAUSAL_CONV1D")}
+        assert pins - kernel_pins == {f"{pkg}=={locked[pkg]}" for pkg in ("pytest", "iniconfig", "pluggy", "pygments")}
+        assert kernel_pins <= pins
     else:
-        commands = [shlex.split("".join(part.value for part in (arg.values if isinstance(arg, ast.JoinedStr) else [arg])
-                                        if isinstance(part, ast.Constant)))
-                    for layer in layers if layer.func.attr == "dockerfile_commands" for arg in layer.args]
-        sync, = [args for args in commands if args[:3] == ["RUN", "uv", "sync"]]
-        assert "--locked" in sync and "--no-dev" in sync
-        assert sync[sync.index("--extra") + 1] == "serve"
+        assert not installs
+        commands = [shlex.split("".join(part.value if isinstance(part, ast.Constant) else ast.unparse(part.value)
+                                        for part in (arg.values if isinstance(arg, ast.JoinedStr) else [arg])))
+                    for layer in layers if layer.func.attr == "run_commands" for arg in layer.args]
+        export, = [args for args in commands if args[:2] == ["uv", "export"]]
+        assert {"--locked", "--no-dev", "--no-emit-project"} <= set(export)
+        assert export[export.index("--extra") + 1] == "serve"
+        base, overlay = sorted((args for args in commands if args[:3] == ["uv", "pip", "install"]), key=lambda args: "-r" not in args)
+        assert all({"--system", "--no-deps"} <= set(args) for args in (base, overlay))
+        assert base[base.index("-r") + 1] == export[export.index("-o") + 1]
+        assert base[-1] == export[export.index("--project") + 1]
+        assert {arg for arg in overlay if "==" in arg} == kernel_pins
 
 
 def modal_deployment(monkeypatch, **settings):

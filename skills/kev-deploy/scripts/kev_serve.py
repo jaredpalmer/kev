@@ -57,13 +57,12 @@ image = (
     modal.Image.debian_slim(python_version="3.13")
     .apt_install("git")
     .run_commands(f"git clone https://github.com/jaredpalmer/kev.git /kev && git -C /kev checkout --quiet {KEV_REF}")
-    .dockerfile_commands(
-        "COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv",
-        "RUN uv sync --project /kev --locked --no-dev --extra serve --no-editable",
-        "ENV PATH=/kev/.venv/bin:$PATH",
+    .run_commands(
+        "uv export --project /kev --locked --no-dev --extra serve --no-hashes --no-emit-project -o /tmp/kev-requirements.txt",
+        "uv pip install --system --compile-bytecode --no-deps -r /tmp/kev-requirements.txt /kev",
     )
     # The fused kernels need FLA 0.5.2 and Triton 3.8.0, overriding torch's locked Triton 3.4. Keep all other locked deps.
-    .uv_pip_install("flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0", extra_options="--no-deps")
+    .run_commands("uv pip install --system --compile-bytecode --no-deps flash-linear-attention==0.5.2 fla-core==0.5.2 einops==0.8.2 triton==3.8.0")
     .env({"HF_HOME": "/hf", "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TOKENIZERS_PARALLELISM": "false", "PYTHONUNBUFFERED": "1",
           "TRITON_CACHE_DIR": "/hf/triton-cache", **SETTINGS})
 )
