@@ -52,8 +52,9 @@ GRAPH_ROW = 1024       # longest question-row bucket the row pass graphs
 GRAPH_ROWS = 32        # question rows per graphed pass; more run as several replays
 GRAPH_STATES = 16      # states per state pass: the bank's entries
 BANK_WIDTH = 4096      # positions per bank entry (states are right-aligned in it; about 2 GB for 16 entries on Kev-4B and 9B)
-EAGER_MASK_ELEMENTS = GRAPH_STATES * GRAPH_STATE * GRAPH_STATE   # 16M elements (~32 MiB bf16): ceiling for explicit 4D
-                       # eager padding masks, matching the largest graphed state pass; larger unequal groups run serially
+EAGER_MASK_ELEMENTS = GRAPH_STATES * GRAPH_STATE * GRAPH_STATE   # 16M elements (~32 MiB bf16): ceiling for 4D eager
+                       # attention masks, matching the largest graphed state pass (unequal state groups, and all cached
+                       # row chunks because Transformers builds a dense causal SDPA mask whenever Sr > 0 and Lb > 1)
 GRAPHS_KEPT = 256      # captured graphs kept, least recently used evicted (a busy server met ~160 on mixed traffic)
 PASS_TOKENS = 256      # tokens a pass costs however few it holds: below about this many, a pass is bound by reading the
                        # weights, not by compute (bf16 GEMMs: peak FLOP/s over memory bandwidth is ~200-400 on H100, H200, B200, L40S)
@@ -221,44 +222,50 @@ def _eager_states(lm, pad_id, items, device, dtype):
 
 
 @torch.no_grad()
+def _run_eager_row_chunk(lm, pad_id, part, out, device, dtype):
+    """Run one eager row chunk in its own scope so cache, layer buffers, masks, and hidden states drop before the next chunk."""
+    N = len(part)
+    Lb_p, Sr_p = max(len(r.ids) for r, _, _ in part), max(r.state_len for r, _, _ in part)
+    cache = DynamicCache(config=lm.config)
+    for l_idx, layer in enumerate(cache.layers):
+        if is_attention(layer):
+            k0, _ = part[0][1][l_idx]
+            kb = torch.zeros((N, k0.shape[1], Sr_p + Lb_p, k0.shape[3]), dtype=k0.dtype, device=device)
+            vb = torch.zeros_like(kb)
+            for n, (r, pairs, slot) in enumerate(part):
+                ks, vs = pairs[l_idx]
+                kb[n, :, Sr_p - r.state_len:Sr_p].copy_(ks[slot, :, ks.shape[-2] - r.state_len:])
+                vb[n, :, Sr_p - r.state_len:Sr_p].copy_(vs[slot, :, vs.shape[-2] - r.state_len:])
+            cache.layers[l_idx] = BufferKV(kb, vb, Sr_p)
+        else:
+            # torch.cat always allocates a fresh tensor, so an unfused DeltaNet layer cannot mutate a cached prefix
+            conv = torch.cat([pairs[l_idx][0][slot:slot + 1] for _, pairs, slot in part], 0)
+            rec = torch.cat([pairs[l_idx][1][slot:slot + 1] for _, pairs, slot in part], 0)
+            set_linear(layer, conv, rec, True)
+    ids = torch.tensor([list(r.ids) + [pad_id] * (Lb_p - len(r.ids)) for r, _, _ in part], dtype=torch.long, device=device)
+    pos = torch.tensor([list(r.pos) + [0] * (Lb_p - len(r.pos)) for r, _, _ in part], dtype=torch.long, device=device)
+    rl, pl = [len(r.ids) for r, _, _ in part], [r.state_len for r, _, _ in part]
+    # Equal-length rows and states have no padding, so we skip _row_masks and the DeltaNet padding mask
+    # (with past_key_values, Transformers still builds a dense (N, 1, Lb_p, Sr_p + Lb_p) causal SDPA mask for Lq > 1).
+    masks = None if (min(rl) == Lb_p and min(pl) == Sr_p) else _row_masks(
+        torch.tensor(rl, dtype=torch.long, device=device)[:, None],
+        torch.tensor(pl, dtype=torch.long, device=device)[:, None], Sr_p, Lb_p, dtype)
+    h = lm(input_ids=ids, position_ids=pos, attention_mask=masks, past_key_values=cache, use_cache=True).last_hidden_state
+    _copy_picks(h, [r for r, _, _ in part], Lb_p, out, device)
+
+
+@torch.no_grad()
 def _eager_rows(lm, pad_id, rows, out, device, dtype):
-    """Batched eager row passes for rows = [(_Row, layer_pairs, slot), ...], grouped by length within ROW_PASS_TOKENS."""
+    """Batched eager row passes for rows = [(_Row, layer_pairs, slot), ...], grouped by length within ROW_PASS_TOKENS
+    and EAGER_MASK_ELEMENTS. The mask cap applies to all cached rows, including equal-length ones, because Transformers
+    still builds a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1."""
     if not rows: return
     for idx in length_groups([len(r.ids) for r, _, _ in rows], GRAPH_ROWS, max_tokens=ROW_PASS_TOKENS):
         Lb, Sr = max(len(rows[i][0].ids) for i in idx), max(rows[i][0].state_len for i in idx)
-        has_pad = min(len(rows[i][0].ids) for i in idx) < Lb or min(rows[i][0].state_len for i in idx) < Sr
-        mask_step = EAGER_MASK_ELEMENTS // (Lb * (Sr + Lb)) if has_pad else GRAPH_ROWS
+        mask_step = EAGER_MASK_ELEMENTS // (Lb * (Sr + Lb))
         step = max(1, min(GRAPH_ROWS, ROW_PASS_TOKENS // (Sr + Lb), mask_step))
         for start in range(0, len(idx), step):
-            part = [rows[i] for i in idx[start:start + step]]
-            N = len(part)
-            Lb_p, Sr_p = max(len(r.ids) for r, _, _ in part), max(r.state_len for r, _, _ in part)
-            cache = DynamicCache(config=lm.config)
-            for l_idx, layer in enumerate(cache.layers):
-                if is_attention(layer):
-                    k0, _ = part[0][1][l_idx]
-                    kb = torch.zeros((N, k0.shape[1], Sr_p + Lb_p, k0.shape[3]), dtype=k0.dtype, device=device)
-                    vb = torch.zeros_like(kb)
-                    for n, (r, pairs, slot) in enumerate(part):
-                        ks, vs = pairs[l_idx]
-                        kb[n, :, Sr_p - r.state_len:Sr_p].copy_(ks[slot, :, ks.shape[-2] - r.state_len:])
-                        vb[n, :, Sr_p - r.state_len:Sr_p].copy_(vs[slot, :, vs.shape[-2] - r.state_len:])
-                    cache.layers[l_idx] = BufferKV(kb, vb, Sr_p)
-                else:
-                    # torch.cat always allocates a fresh tensor, so an unfused DeltaNet layer cannot mutate a cached prefix
-                    conv = torch.cat([pairs[l_idx][0][slot:slot + 1] for _, pairs, slot in part], 0)
-                    rec = torch.cat([pairs[l_idx][1][slot:slot + 1] for _, pairs, slot in part], 0)
-                    set_linear(layer, conv, rec, True)
-            ids = torch.tensor([list(r.ids) + [pad_id] * (Lb_p - len(r.ids)) for r, _, _ in part], dtype=torch.long, device=device)
-            pos = torch.tensor([list(r.pos) + [0] * (Lb_p - len(r.pos)) for r, _, _ in part], dtype=torch.long, device=device)
-            rl, pl = [len(r.ids) for r, _, _ in part], [r.state_len for r, _, _ in part]
-            # Equal-length rows and states have no padding, so we skip building _row_masks and the DeltaNet padding mask
-            # (with past_key_values, Transformers still constructs its own causal SDPA mask for Lq > 1).
-            masks = None if (min(rl) == Lb_p and min(pl) == Sr_p) else _row_masks(
-                torch.tensor(rl, dtype=torch.long, device=device)[:, None],
-                torch.tensor(pl, dtype=torch.long, device=device)[:, None], Sr_p, Lb_p, dtype)
-            h = lm(input_ids=ids, position_ids=pos, attention_mask=masks, past_key_values=cache, use_cache=True).last_hidden_state
-            _copy_picks(h, [r for r, _, _ in part], Lb_p, out, device)
+            _run_eager_row_chunk(lm, pad_id, [rows[i] for i in idx[start:start + step]], out, device, dtype)
 
 
 @torch.no_grad()

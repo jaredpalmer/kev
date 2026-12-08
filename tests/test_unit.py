@@ -663,6 +663,124 @@ def test_run_batch_routing_dispatch_and_oom_cleanup(tiny_model, monkeypatch):
     assert len(cache_refs) == 1 and cache_refs[0]() is None
 
 
+def test_eager_rows_caps_mask_elements_for_equal_and_padded_rows(tiny_model, monkeypatch):
+    """_eager_rows enforces EAGER_MASK_ELEMENTS for both equal-length and padded cached rows (Transformers still builds
+    a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1), batches N=2 at the cap, and matches
+    serial probs_one within 1e-5."""
+    import kev.cuda_graphs as cg
+    from kev.model import rows_of
+    tok, m = tiny_model
+    q_a = {"instr": "which team is the customer charged twice", "options": ["billing", "shipping"], "label": 0}
+    q_b = {"instr": "which team is the customer charged twice", "options": ["shipping", "billing"], "label": 0}
+    q_longer = {"instr": "which team is the customer charged twice it it", "options": ["billing", "shipping"], "label": 0}
+    cases = [
+        ([{"state": "it it it billing", "questions": [q_a]},
+          {"state": "it it it shipping", "questions": [q_b]}], False),   # equal-length states and rows
+        ([{"state": "it it it", "questions": [q_a]},
+          {"state": "it it it it", "questions": [q_longer]}], True),    # unequal states and unequal rows
+    ]
+    orig_eager_rows, orig_forward = cg._eager_rows, m.lm.forward
+    for recs, expect_mask in cases:
+        encs = [m.encode(tok, r) for r in recs]
+        splits = [rows_of(e) for e in encs]
+        s_lens = [len(S) for S, _, _ in splits]
+        r_lens = [len(rows[0]["ids"]) for _, _, rows in splits]
+        Sr, Lb = max(s_lens), max(r_lens)
+        if not expect_mask:
+            assert s_lens[0] == s_lens[1] and r_lens[0] == r_lens[1]
+        else:
+            assert s_lens[0] < s_lens[1] and r_lens[0] < r_lens[1]
+        pair_mask = 2 * Lb * (Sr + Lb)
+        assert 2 * Sr * Sr <= pair_mask - 1   # state length_groups keeps both requests in one group
+
+        with torch.no_grad():
+            refs = [m.probs(e) for e in encs]
+            cached = [m.prefix(e)[1] for e in encs]
+            reqs = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], c, True, [[r["decide"], *r["opts"]] for r in rows])
+                    for (S, Sp, rows), c in zip(splits, cached)]
+            for cap, want_chunks, want_masks in ((pair_mask - 1, [1, 1], [False, False]),
+                                                 (pair_mask, [2], [expect_mask])):
+                row_groups, seen_chunks, seen_masks = [], [], []
+                with monkeypatch.context() as mp:
+                    mp.setattr(cg, "EAGER_MASK_ELEMENTS", cap)
+                    mp.setattr(cg, "_eager_rows", lambda lm, pad, rows, out, dev, dt: (
+                        row_groups.append(len(rows)), orig_eager_rows(lm, pad, rows, out, dev, dt)))
+                    def tracked_forward(*args, **kwargs):
+                        seen_chunks.append(kwargs["input_ids"].shape[0])
+                        seen_masks.append(kwargs["attention_mask"] is not None)
+                        return orig_forward(*args, **kwargs)
+                    mp.setattr(m.lm, "forward", tracked_forward)
+                    X, _ = cg.run_batch(m.lm, m.pad_id, reqs, graphs=None)
+                ps = iter(m._readout_many(X, [len(r["opts"]) for _, _, rows in splits for r in rows]))
+                got = [[next(ps) for _ in rows] for _, _, rows in splits]
+                assert row_groups == [2] and seen_chunks == want_chunks and seen_masks == want_masks
+                for ref, p in zip(refs, got):
+                    assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, p))
+
+
+def test_eager_rows_drops_chunk_scratch_before_next_chunk(tiny_model, monkeypatch):
+    """_run_eager_row_chunk scopes each row chunk so chunk 1's DynamicCache, attention/DeltaNet layer buffers, masks,
+    and hidden states are collected before chunk 2 begins allocating its own DynamicCache."""
+    import gc, weakref
+    import kev.cuda_graphs as cg
+    from kev.model import rows_of
+    tok, m = tiny_model
+    q_s = {"instr": "which team is the customer charged twice", "options": ["billing", "shipping"], "label": 0}
+    q_m = {"instr": "which team is the customer charged twice it", "options": ["billing", "shipping"], "label": 0}
+    q_l = {"instr": "which team is the customer charged twice it it", "options": ["billing", "shipping"], "label": 0}
+    rec = {"state": "it it it it", "questions": [q_s, q_m, q_m, q_l]}   # sorted chunks [q_s, q_m] and [q_m, q_l] both pad
+    enc = m.encode(tok, rec)
+    S, Sp, rows = rows_of(enc)
+    Sr, Lb = len(S), max(len(r["ids"]) for r in rows)
+    assert min(len(r["ids"]) for r in rows) < Lb
+
+    with torch.no_grad():
+        ref = m.probs(enc)
+        cached = m.prefix(enc)[1]
+        req = cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], cached, True, [[r["decide"], *r["opts"]] for r in rows])
+
+        orig_cache_cls, orig_forward = cg.DynamicCache, m.lm.forward
+        chunk_refs, alive_at_next_alloc, seen_chunks = [], [], []
+
+        def tracked_cache(*args, **kwargs):
+            if chunk_refs:
+                gc.collect()
+                alive_at_next_alloc.append({name: r() is not None for name, r in chunk_refs})
+                chunk_refs.clear()
+            return orig_cache_cls(*args, **kwargs)
+
+        def tracked_forward(*args, **kwargs):
+            seen_chunks.append(kwargs["input_ids"].shape[0])
+            cache, masks = kwargs["past_key_values"], kwargs["attention_mask"]
+            assert masks is not None   # each chunk of 2 has unequal row lengths -> _row_masks tensors exist
+            out = orig_forward(*args, **kwargs)
+            if len(seen_chunks) == 1:
+                chunk_refs.append(("cache", weakref.ref(cache)))
+                for i, layer in enumerate(cache.layers):
+                    if cg.is_attention(layer):
+                        chunk_refs.append((f"attn{i}_kb", weakref.ref(layer.buffers[0])))
+                        chunk_refs.append((f"attn{i}_vb", weakref.ref(layer.buffers[1])))
+                    else:
+                        conv, rec_s = cg.layer_tensors(layer)
+                        chunk_refs.append((f"lin{i}_conv", weakref.ref(conv)))
+                        chunk_refs.append((f"lin{i}_rec", weakref.ref(rec_s)))
+                for k, t in masks.items():
+                    chunk_refs.append((f"mask_{k}", weakref.ref(t)))
+                chunk_refs.append(("h", weakref.ref(out.last_hidden_state)))
+            return out
+
+        monkeypatch.setattr(cg, "EAGER_MASK_ELEMENTS", 2 * Lb * (Sr + Lb))   # step = 2 -> chunks [2, 2]
+        monkeypatch.setattr(cg, "DynamicCache", tracked_cache)
+        monkeypatch.setattr(m.lm, "forward", tracked_forward)
+        X, _ = cg.run_batch(m.lm, m.pad_id, [req], graphs=None)
+        got = m._readout_many(X, [len(r["opts"]) for r in rows])
+
+    assert seen_chunks == [2, 2]
+    assert len(alive_at_next_alloc) == 1
+    assert not any(alive_at_next_alloc[0].values()), f"chunk 1 scratch outlived chunk: {alive_at_next_alloc[0]}"
+    assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, got))
+
+
 def test_rows_hidden_replicates_cache_without_changing_prefix(monkeypatch):
     import kev.model as M
 
