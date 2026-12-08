@@ -303,13 +303,17 @@ def models():
     a client may ignore: the run, the base, the device, the backend and precision, the temperature, prefix-cache stats."""
     s = server()
     ck, meta = s.checkpoint, s.checkpoint.meta
+    cache = s.prefix_cache
+    # Snapshot keys only: report consistent occupancy without retaining prefix tensors or waiting for a batch.
+    cached_keys = tuple(cache.entries)
     card = {"description": f"Kev pointer head on {meta.base}, serving {ck.requested} at temperature {s.model.head.temperature:.2f}",
             "release_date": s.release_date,
             "run": ck.requested, "base": meta.base, "lora": meta.lora, "device": s.device, "backend": s.model.backend, "dtype": s.model.dtype,
             "temperature": s.model.head.temperature, "max_state_tokens": SERVE_MAX_STATE, "truncate_states": s.truncate_states,
             "cuda_graphs": graphs.stats() if (graphs := getattr(s.model, "graphs", None)) else None,
-            "prefix_cache": {"size": s.prefix_cache.size, "min_state_tokens": s.prefix_cache.min_tokens, "max_tokens": s.prefix_cache.max_tokens, "hits": s.prefix_cache.hits,
-                             "misses": s.prefix_cache.misses, "cached_states": len(s.prefix_cache.entries), "oom_retries": s.prefix_cache.oom_retries},
+            "prefix_cache": {"size": cache.size, "min_state_tokens": cache.min_tokens, "max_tokens": cache.max_tokens, "hits": cache.hits,
+                             "misses": cache.misses, "cached_states": len(cached_keys), "cached_tokens": sum(len(k[0]) for k in cached_keys),
+                             "oom_retries": cache.oom_retries},
             "batches": {"count": s.batches, "requests": s.batched_requests, "queued": s.queue.qsize()}}
     return {"models": [{"name": name, **card} for name in MODEL_NAMES]}
 

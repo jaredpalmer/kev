@@ -291,6 +291,8 @@ Objects and arrays are converted to labeled text. Delimiter-like strings in user
 | `POST` | `/v1/systemone/permute` | Run one Choice question with different option orders (`n_perm` 1 to 64, default 6) |
 | `POST` | `/v1/systemone/separate` | Run each question in its own forward pass |
 
+For cache diagnostics, compare `prefix_cache.cached_tokens` with `prefix_cache.max_tokens` in either `/v1/models` card. These are state-token counts, not GPU bytes. On CUDA, PyTorch can keep unused allocator reservations after tensors are freed, so process memory staying high does not by itself show that the prefix cache is still growing. For a comparison without retained prefixes, restart with `KEV_PREFIX_CACHE=0` and replay the same requests.
+
 A request may carry any number of questions. The server runs them a token budget at a time (one maximal row of 16,384 tokens per forward pass, counting the cached document once per question in that pass), so memory does not grow with the question count and the answers do not depend on the split. Every response carries an `x-typesafe-request-id` header. The server binds to `127.0.0.1` (`--host 0.0.0.0` to accept other machines) and is open by default; set `KEV_API_KEY` to require `Authorization: Bearer <key>` on `/v1/*`, as the TypeSafe clients always send it.
 
 | Variable | Effect |
