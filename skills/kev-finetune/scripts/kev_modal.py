@@ -49,10 +49,13 @@ image = (
     modal.Image.debian_slim(python_version="3.13")
     .apt_install("git")
     .run_commands(f"git clone {KEV_REPO} {KEV_ROOT} && git -C {KEV_ROOT} checkout --quiet {KEV_REF}")
-    .uv_pip_install(f"kev[serve] @ file://{KEV_ROOT}")
-    # Gated DeltaNet kernels for the Qwen3.5 hybrid backbones; torch 2.8 pins triton 3.4, fla needs >= 3.7.1 on Hopper.
-    # Pinned: the endpoint's fused kernels (kev.fused_qwen35) patch this fla's kernel launches and refuse any other version
-    .uv_pip_install("flash-linear-attention==0.5.2", "triton>=3.7.1")
+    .dockerfile_commands(
+        "COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /usr/local/bin/uv",
+        f"RUN uv sync --project {KEV_ROOT} --locked --no-dev --extra serve --no-editable",
+        f"ENV PATH={KEV_ROOT}/.venv/bin:$PATH",
+    )
+    # The fused kernels need FLA 0.5.2 and Triton 3.8.0, overriding torch's locked Triton 3.4. Keep all other locked deps.
+    .uv_pip_install("flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0", extra_options="--no-deps")
     .env({"HF_HOME": HF, "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TOKENIZERS_PARALLELISM": "false", "PYTHONUNBUFFERED": "1",
           "TRITON_CACHE_DIR": f"{HF}/triton-cache"})   # compiled DeltaNet kernels persist on the cache volume: saves ~1 min per cold start
     .env(SETTINGS)

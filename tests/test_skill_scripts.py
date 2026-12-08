@@ -2,8 +2,11 @@
 generator prompt/balancing and response parsing; the kev-deploy Modal configuration. No network.
 Run: uv run python -m pytest tests/test_skill_scripts.py -q
 """
+import ast
 import json
+import shlex
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -19,6 +22,44 @@ import plan_size  # noqa: E402
 import split_data  # noqa: E402
 
 SPEC = json.loads((SKILL / "assets/workload.example.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("path", [
+    "skills/kev-deploy/scripts/kev_serve.py",
+    "skills/kev-finetune/scripts/kev_modal.py",
+    "modal_app.py",
+])
+def test_modal_image_uses_locked_dependencies_and_pinned_kernel_overlay(path):
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    image = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "image" for target in node.targets))
+    layers = [node for node in ast.walk(image) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    overlays = [layer for layer in layers if layer.func.attr == "uv_pip_install"
+                and not (path == "modal_app.py" and len(layer.args) == 1
+                         and isinstance(layer.args[0], ast.Name) and layer.args[0].id == "CAUSAL_CONV1D")]
+    assert len(overlays) == 1, "Only the CUDA kernel overlay may install packages outside the lock"
+    overlay, = overlays
+    pins = {ast.literal_eval(arg) for arg in overlay.args}
+    assert pins == {"flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0"}
+    assert any(kw.arg == "extra_options" and ast.literal_eval(kw.value) == "--no-deps" for kw in overlay.keywords)
+    locked = {pkg["name"]: pkg["version"] for pkg in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]}
+    for pin in pins:
+        package, version = pin.split("==")
+        # The CUDA overlay intentionally replaces the Triton that torch 2.8 installs from the lock.
+        if package in locked and package != "triton":
+            assert version == locked[package]
+    if path == "modal_app.py":
+        sync, = [layer for layer in layers if layer.func.attr == "uv_sync"]
+        options = {kw.arg: ast.literal_eval(kw.value) for kw in sync.keywords if kw.arg != "uv_project_dir"}
+        assert options["extras"] == ["serve"] and options["groups"] == ["dev"]
+        assert options["frozen"] is False and "--locked" in shlex.split(options["extra_options"])
+    else:
+        commands = [shlex.split("".join(part.value for part in (arg.values if isinstance(arg, ast.JoinedStr) else [arg])
+                                        if isinstance(part, ast.Constant)))
+                    for layer in layers if layer.func.attr == "dockerfile_commands" for arg in layer.args]
+        sync, = [args for args in commands if args[:3] == ["RUN", "uv", "sync"]]
+        assert "--locked" in sync and "--no-dev" in sync
+        assert sync[sync.index("--extra") + 1] == "serve"
 
 
 def modal_deployment(monkeypatch, **settings):
