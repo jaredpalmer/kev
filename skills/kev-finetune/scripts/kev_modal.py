@@ -50,7 +50,7 @@ image = (
     .apt_install("git")
     .run_commands(f"git clone {KEV_REPO} {KEV_ROOT} && git -C {KEV_ROOT} checkout --quiet {KEV_REF}")
     .run_commands(
-        f"uv export --project {KEV_ROOT} --locked --no-dev --extra serve --no-hashes --no-emit-project -o /tmp/kev-requirements.txt",
+        f"uv export --project {KEV_ROOT} --frozen --no-dev --extra serve --no-hashes --no-emit-project -o /tmp/kev-requirements.txt",
         f"uv pip install --system --compile-bytecode --no-deps -r /tmp/kev-requirements.txt {KEV_ROOT}",
     )
     # The fused kernels need FLA 0.5.2 and Triton 3.8.0, overriding torch's locked Triton 3.4. Keep all other locked deps.

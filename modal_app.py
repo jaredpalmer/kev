@@ -55,7 +55,7 @@ CAUSAL_CONV1D = "https://github.com/Dao-AILab/causal-conv1d/releases/download/v1
 image = (
     modal.Image.debian_slim(python_version="3.13")
     .apt_install("git")
-    .uv_sync(uv_project_dir=str(ROOT), groups=[], extras=["serve"], frozen=False, extra_options="--locked --no-dev")
+    .uv_sync(uv_project_dir=str(ROOT), groups=[], extras=["serve"], extra_options="--no-dev")
     # Gated DeltaNet kernels for the Qwen3.5 hybrid backbones (transformers falls back to slow reference code without them)
     # fla refuses its gated chunk backward on Hopper with Triton 3.4-3.7.0 (incorrect results, fla#640); torch 2.8 pins 3.4
     .uv_pip_install("flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0", extra_options="--no-deps")
