@@ -6,15 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
-from kev.metrics import paired_bootstrap
+from kev.metrics import paired_bootstrap, scored_rows
 from kev.suite import read_json, write_json
 
 
 def nll_sensitivity(rows, floor):
     tasks = defaultdict(list)
-    for row in rows:
-        if row["variant"] == "clean":
-            tasks[row["task"]].append(-math.log(max(row["p"][row["label"]], floor)))
+    for row in scored_rows(rows):
+        tasks[row["task"]].append(-math.log(max(row["p"][row["label"]], floor)))
     return float(np.mean([np.mean(v) for v in tasks.values()]))
 
 
