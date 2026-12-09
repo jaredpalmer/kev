@@ -373,6 +373,90 @@ def test_prefix_cache_makes_room_before_the_batch():
             assert list(a.entries.items()) == list(b.entries.items()) and (a.hits, a.misses) == (b.hits, b.misses), step
 
 
+def test_models_reports_only_tokens_in_resident_prefixes(monkeypatch):
+    from queue import Queue
+    from fastapi.testclient import TestClient
+    from kev import serve
+
+    cache = serve.PrefixCache(size=4, min_tokens=1, max_tokens=10)
+    metadata = SimpleNamespace(base="tiny", lora=0)
+    server = SimpleNamespace(
+        checkpoint=SimpleNamespace(requested="tiny", meta=metadata),
+        model=SimpleNamespace(head=SimpleNamespace(temperature=1.0), backend="torch", dtype="float32"),
+        release_date="2026-01-01", device="cpu", truncate_states=False,
+        prefix_cache=cache, batches=0, batched_requests=0, queue=Queue(),
+    )
+    monkeypatch.setattr(serve, "server", lambda: server)
+
+    def remember(token, length):
+        enc = {"ids": [token] * length, "seg": [0] * length}
+        keys, cached, keep = cache.plan([enc])
+        cache.make_room(keys, cached, keep)
+        cache.store(keys, cached, ["prefix" if keep[0] else None])
+
+    with TestClient(serve.app) as client:
+        def occupancy():
+            response = client.get("/v1/models")
+            assert response.status_code == 200
+            cards = [m["prefix_cache"] for m in response.json()["models"]]
+            assert len(cards) == 2 and cards[0] == cards[1]
+            return cards[0]["cached_tokens"], cards[0]["cached_states"], cards[0]["max_tokens"]
+
+        assert occupancy() == (0, 0, 10)
+        remember(1, 5)
+        remember(2, 4)
+        assert occupancy() == (9, 2, 10)
+        remember(3, 3)
+        assert occupancy() == (7, 2, 10)
+        remember(4, 11)
+        assert occupancy() == (7, 2, 10)
+        keys, cached, keep = cache.plan([{"ids": [5] * 10, "seg": [0] * 10}])
+        cache.make_room(keys, cached, keep)
+        assert occupancy() == (0, 0, 10)
+        cache.store(keys, cached, ["prefix"])
+        assert occupancy() == (10, 1, 10)
+        cache.clear()
+        assert occupancy() == (0, 0, 10)
+
+
+def test_models_reports_last_completed_cache_occupancy_during_replacement(monkeypatch):
+    from queue import Queue
+    from fastapi.testclient import TestClient
+    from kev import serve
+
+    cache = serve.PrefixCache(size=1, min_tokens=1, max_tokens=10)
+    server = SimpleNamespace(
+        checkpoint=SimpleNamespace(requested="tiny", meta=SimpleNamespace(base="tiny", lora=0)),
+        model=SimpleNamespace(head=SimpleNamespace(temperature=1.0), backend="torch", dtype="float32"),
+        release_date="2026-01-01", device="cpu", truncate_states=False,
+        prefix_cache=cache, batches=0, batched_requests=0, queue=Queue(),
+    )
+    monkeypatch.setattr(serve, "server", lambda: server)
+    first, replacement = ((1,) * 6, False), ((2,) * 5, False)
+    cache.store([first], [None], ["first prefix"])
+    over = cache.over
+    observed = []
+    with TestClient(serve.app) as client:
+        def occupancy():
+            response = client.get("/v1/models")
+            assert response.status_code == 200
+            stats = response.json()["models"][0]["prefix_cache"]
+            assert stats["cached_states"] <= stats["size"]
+            assert stats["cached_tokens"] <= stats["max_tokens"]
+            return stats["cached_states"], stats["cached_tokens"]
+
+        def observe_before_eviction(keys):
+            if len(keys) == 2:
+                observed.append(occupancy())
+            return over(keys)
+
+        # Pause store after inserting the replacement but before evicting the old key.
+        monkeypatch.setattr(cache, "over", observe_before_eviction)
+        cache.store([replacement], [None], ["replacement prefix"])
+        assert observed == [(1, 6)]
+        assert occupancy() == (1, 5)
+        assert list(cache.entries) == [replacement]
+
 def test_out_of_memory_drops_the_prefix_cache_and_retries_once():
     """kev.serve.Server._run: a pass out of device memory with states cached clears the cache and runs once more (#75: a
     full cache kept failing every later batch); a second failure fails the batch with the cache left empty, and an
