@@ -426,6 +426,19 @@ Long documents are read into the cache 1,024 tokens at a time, so memory stays c
 
 Adapter checkpoints are folded into the base as they load, which briefly holds a second copy of the weights. Full-weight checkpoints like Kev-27B load as saved, with nothing merged, so loading needs only the weights. We checked this on Kev-4B written out as full bf16 weights: loading peaked at 8.4 GB for 8.4 GB of weights, against 15.9 GB for the adapter path. Its answers matched the adapter path exactly once both hold the same bf16 values, and stayed within 0.015 of the fp32 path on 60 questions (`runs/mlx-full-4b`). Kev-27B's weights are 51 GB. By the same measurements it needs about 51 GB plus working memory, so a 64 GB Mac is borderline and a 96–128 GB Mac should fit. We haven't run it on a Mac that large yet. Kev-27B's first version, an adapter, did run this way on a 128 GB M5 Max, matching the published accuracy (thanks to Sean Connelly, [#175](https://github.com/jaredpalmer/kev/pull/175)).
 
+To skip the merge at every load, `kev.mlx_export` writes an adapter checkpoint once as a standalone [mlx-lm](https://github.com/ml-explore/mlx-lm) folder: the adapter folded into the base with the same arithmetic, the pointer head alongside, and optionally the backbone quantized with mlx-lm's own `quantize_model`:
+
+```bash
+uv run --extra mlx python -m kev.mlx_export --run jaredpalmer/kev-9b@<sha> --out runs/mlx/kev-9b-8bit --bits 8
+```
+
+```python
+from kev.mlx_export import load
+tok, model = load("runs/mlx/kev-9b-8bit")   # an MLXDecisionModel, as Checkpoint.load returns on MLX
+```
+
+Leave out `--bits` to keep the base's bf16: that folder gives exactly the adapter path's answers. On Kev-9B (M4 Max, 300 decision-v7 development records, `scripts/mlx_builds.py`) the bf16 folder loads in 3.8 s at a 17.5 GB peak against 43.8 s and 30.1 GB for the adapter path; 8 bits loads in 1.9 s at 9.9 GB and changes one answer in 300 (probabilities within 0.12); 4 bits changes 11 (within 0.54), too much for calibrated thresholds. Scoring speed is the same for all of them.
+
 The server runs in bf16 on GPUs and Macs. Its probabilities differ from the fp32 path the published evaluations use by at most about 0.03 on a GPU and 0.05 on a Mac, and the top answer changes on about one question in 300. Set `KEV_DTYPE=fp32` for the exact path. `/v1/models` reports the backend and precision in use. `uv run modal run modal_app.py::serving --run jaredpalmer/kev-4b --gpu L40S --name <name>` measures a row of the table on your own account (the rows above: `runs/serve-*`, `runs/grouping-4b-h100`, `runs/fused-27b-*`, `runs/serving-27b-r23`).
 
 ### Modal HTTP Performance

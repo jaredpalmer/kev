@@ -134,11 +134,13 @@ class MLXDecisionModel:
         self.lm = lm                                                  # mlx-lm qwen3_5.Model from load_base (+ merge_lora) or load_full
         self.text = self.lm.language_model.model                      # Qwen3_5TextModel: embeddings -> layers -> final norm = `.model.last_hidden_state`
         self.pad_id = pad_id
-        self.head = PointerHead(self.text.embed_tokens.weight.shape[1], dp=head_dim).eval()
+        # the hidden size from the final norm: a quantized build (kev.mlx_export --bits) packs the embedding table
+        self.head = PointerHead(self.text.norm.weight.shape[0], dp=head_dim).eval()
 
     @property
     def dtype(self):
-        return str(self.text.embed_tokens.weight.dtype).removeprefix("mlx.core.")
+        bits = getattr(self.text.embed_tokens, "bits", None)
+        return f"int{bits}" if bits else str(self.text.embed_tokens.weight.dtype).removeprefix("mlx.core.")
 
     def eval(self):
         self.head.eval(); return self
