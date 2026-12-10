@@ -27,7 +27,7 @@ import time
 
 import modal
 
-KEV_REF = "0a7b8d15dbac63baa096feb5893e414df81f48fc"   # github.com/jaredpalmer/kev commit whose kev package this endpoint runs
+KEV_REF = "8a7112ba714dabcf36c3ea76c31088f55c023ac6"   # github.com/jaredpalmer/kev commit whose kev package this endpoint runs
 # GPU preference lists (Modal takes the first with capacity), from runs/serve-*/, runs/fused-27b-*/ and runs/serving-*/report.json in the repo.
 # An L4 is enough for the 0.8B but runs out of compute on the 4B; the L40S is the cheapest GPU that answers the 4B in tens
 # of milliseconds, the H100 the fastest for the 4B and 9B. The A100 is slower than the L40S here and costs more. Kev-27B
