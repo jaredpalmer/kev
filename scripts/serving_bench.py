@@ -3,7 +3,7 @@
     uv run modal run modal_app.py::serving --run jaredpalmer/kev-4b --gpu A100-80GB --name serving-4b-a100
     python scripts/serving_bench.py --run jaredpalmer/kev-4b --out runs/serving-4b      # on a CUDA machine
     uv run modal run modal_app.py::serving --run jaredpalmer/kev-27b --gpu H200 --name lc-serve-27b-h200-3 --flags "--state_tokens 8192,16384,32768,49152,65536 --reps 3"             # long states only (long_states)
-    python scripts/serving_bench.py --run jaredpalmer/kev-4b --eager-batch --out runs/eager-batch-4b   # cross-request eager batching workloads (eager_batch)
+    python scripts/serving_bench.py --run jaredpalmer/kev-4b@6cfce5c2 --eager-batch --out runs/eager-batch-4b   # cross-request eager batching workloads (eager_batch)
 
 Parity: for n clean development records of decision-v7, the probabilities served in bf16 (eager, and through CUDA graphs:
 the state-pass miss path and the cached-state hit path) against the fp32 eager path every reported number uses (max and
@@ -15,7 +15,7 @@ fp32 mechanism check (kev.experiment.mechanism_checks, 8 records, tolerance 1e-3
 precision the API serves. Every record is encoded as the server admits it (kev.model.admit: the serving context, strict),
 so no read here runs on a cut state. Writes report.json.
 """
-import argparse, gc, json, statistics, time
+import argparse, atexit, gc, json, statistics, subprocess, sys, time
 from pathlib import Path
 
 import torch
@@ -27,7 +27,7 @@ from kev.device import allocated_bytes, empty_cache, sync
 from kev.experiment import ISOLATION_PROBE
 from kev.model import admit
 from kev.serve import Server
-from kev.suite import load_split, write_json
+from kev.suite import load_split, read_json, write_json
 
 QUESTIONS = {
     "department": {"type": "choice", "instructions": "Which team should handle this?",
@@ -215,6 +215,7 @@ def _measure_concurrent(server, m, tok, recs, c):
     pairs = [(torch.tensor(p), q) for ps, qs in zip(got, refs) for p, q in zip(ps, qs)]
     return {**metrics, "first": first, "peak_allocated_gb": peak_gb,
             "batches": batches, "mean_batch_size": round(batched / max(1, batches), 2),
+            "parity_reference": "same_model_serial_bf16_probs",
             "questions": len(pairs), **agreement(pairs)}
 
 
@@ -307,16 +308,14 @@ def _cached_row_boundary(m, tok, state_tokens=5000, branch_tokens=3000, reps=10)
         "resident_with_prefixes_gb": round(base / 1e9, 2),
         "peak_allocated_gb": round(peak / 1e9, 2),
         "peak_over_prefixes_gb": round((peak - base) / 1e9, 2),
+        "parity_reference": "same_model_serial_bf16_probs",
         "questions": len(pairs),
         **agreement(pairs),
     }
 
 
-def eager_batch(ck, suite, out, seed=0, reps=10):
-    """--eager-batch: deterministic benchmarks for cross-request eager batching on CUDA (bf16, fused):
-    (1) mixed short + long row (graphs ON, n=64, c=16),
-    (2) equal-length cached-row boundary (graphs ON, two 5,000-tok states + two 3,000-tok rows via probs_batch),
-    (3) graphs-off CUDA serving (decision-v7 dev, n=128, seed=0, c=16). Writes <out>/report.json."""
+def _eager_batch_arm(ck, suite, out, arm, seed=0, reps=10):
+    """Run one process-isolated arm ('graphs_on' or 'graphs_off') of --eager-batch and write <out>/<arm>.json."""
     import random
     import kev.cuda_graphs as cg
     from kev.api import to_record
@@ -325,6 +324,8 @@ def eager_batch(ck, suite, out, seed=0, reps=10):
 
     report = {
         "mode": "eager_batch",
+        "arm": arm,
+        "process_isolated_arms": True,
         "run": ck.requested,
         "checkpoint": Path(ck.path).name,
         "checkpoint_path": str(ck.path),
@@ -337,82 +338,116 @@ def eager_batch(ck, suite, out, seed=0, reps=10):
         "row_pass_tokens": ROW_PASS_TOKENS,
         "eager_mask_elements": getattr(cg, "EAGER_MASK_ELEMENTS", None),
     }
-    save = lambda: write_json(Path(out) / "report.json", report)
+    arm_path = Path(out) / f"{arm}.json"
+    save = lambda: write_json(arm_path, report)
 
-    t = time.time()
-    tok, m = ck.load("cuda", LoadOptions(dtype=torch.bfloat16, cuda_graphs=True, fused=True))
-    load_s = round(time.time() - t, 1)
-    report["environment"] = kernel_environment(m, "cuda")
-    report["graphs_on"] = {
-        "load_seconds": load_s,
-        "resident_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
-        "batches_requests": getattr(m, "batches_requests", None),
-    }
-    server = None
-    try:
-        mixed_qs = {**FIVE, "policy_audit": LONG_POLICY_QUESTION}
-        mixed = [to_record(SystemOneRequest.model_validate({"state": f"Ticket {2000 + i}. {TICKET}", "questions": mixed_qs}))[0]
-                 for i in range(64)]
-        S0, _, rows0 = rows_of(admit(m, tok, mixed[0]))
-        branch_lens = [len(r["ids"]) for r in rows0]
-        server = Server(ck, tok, m, "cuda", release_date="-")
-        try:
-            res = _measure_concurrent(server, m, tok, mixed, 16)
-            server.wait_idle()
-            report["graphs_on"]["graphs"] = m.graphs.stats() if m.graphs is not None else None
-        finally:
-            server.close()
-            server = None
-        report["mixed_short_long_row"] = {
-            "cuda_graphs": True,
-            "n": len(mixed),
-            "concurrency": 16,
-            "state_tokens": len(S0),
-            "branch_tokens": branch_lens,
-            "long_branch_tokens": max(branch_lens),
-            **res,
+    if arm == "graphs_on":
+        t = time.time()
+        tok, m = ck.load("cuda", LoadOptions(dtype=torch.bfloat16, cuda_graphs=True, fused=True))
+        load_s = round(time.time() - t, 1)
+        report["environment"] = kernel_environment(m, "cuda")
+        report["graphs_on"] = {
+            "load_seconds": load_s,
+            "resident_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
+            "batches_requests": getattr(m, "batches_requests", None),
         }
-        print("mixed_short_long_row", report["mixed_short_long_row"], flush=True); save()
-
-        empty_cache("cuda")
-        report["equal_length_cached_row_boundary"] = _cached_row_boundary(m, tok, reps=reps)
-        print("equal_length_cached_row_boundary", report["equal_length_cached_row_boundary"], flush=True); save()
-    finally:
-        del server, m
-        gc.collect()
-        empty_cache("cuda")
-
-    t = time.time()
-    tok, m = ck.load("cuda", LoadOptions(dtype=torch.bfloat16, cuda_graphs=False, fused=True))
-    report["graphs_off"] = {
-        "load_seconds": round(time.time() - t, 1),
-        "resident_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
-        "batches_requests": getattr(m, "batches_requests", None),
-    }
-    server = None
-    try:
-        dev = random.Random(seed).choices([materialize(r) for r in load_split(suite, "development")], k=128)
-        server = Server(ck, tok, m, "cuda", release_date="-")
+        server = None
         try:
-            res = _measure_concurrent(server, m, tok, dev, 16)
-        finally:
-            server.close()
-            server = None
-        report["graphs_off_decision_v7"] = {
-            "cuda_graphs": False,
-            "suite": suite,
-            "split": "development",
-            "seed": seed,
-            "n": len(dev),
-            "concurrency": 16,
-            **res,
-        }
-        print("graphs_off_decision_v7", report["graphs_off_decision_v7"], flush=True); save()
-    finally:
-        del server, m
-        gc.collect()
-        empty_cache("cuda")
+            mixed_qs = {**FIVE, "policy_audit": LONG_POLICY_QUESTION}
+            mixed = [to_record(SystemOneRequest.model_validate({"state": f"Ticket {2000 + i}. {TICKET}", "questions": mixed_qs}))[0]
+                     for i in range(64)]
+            S0, _, rows0 = rows_of(admit(m, tok, mixed[0]))
+            branch_lens = [len(r["ids"]) for r in rows0]
+            server = Server(ck, tok, m, "cuda", release_date="-")
+            try:
+                res = _measure_concurrent(server, m, tok, mixed, 16)
+                server.wait_idle()
+                report["graphs_on"]["graphs"] = m.graphs.stats() if m.graphs is not None else None
+            finally:
+                with server.lock:
+                    server.prefix_cache.clear()
+                server.close()
+                atexit.unregister(server.close)
+                server = None
+                gc.collect()
+                empty_cache("cuda")
+            report["mixed_short_long_row"] = {
+                "cuda_graphs": True,
+                "n": len(mixed),
+                "concurrency": 16,
+                "state_tokens": len(S0),
+                "branch_tokens": branch_lens,
+                "long_branch_tokens": max(branch_lens),
+                **res,
+            }
+            print("mixed_short_long_row", report["mixed_short_long_row"], flush=True); save()
 
+            empty_cache("cuda")
+            report["equal_length_cached_row_boundary"] = _cached_row_boundary(m, tok, reps=reps)
+            print("equal_length_cached_row_boundary", report["equal_length_cached_row_boundary"], flush=True); save()
+        finally:
+            del server, m
+            gc.collect()
+            empty_cache("cuda")
+        return report
+
+    if arm == "graphs_off":
+        t = time.time()
+        tok, m = ck.load("cuda", LoadOptions(dtype=torch.bfloat16, cuda_graphs=False, fused=True))
+        report["environment"] = kernel_environment(m, "cuda")
+        report["graphs_off"] = {
+            "load_seconds": round(time.time() - t, 1),
+            "resident_gb": round(torch.cuda.memory_allocated() / 1e9, 2),
+            "batches_requests": getattr(m, "batches_requests", None),
+        }
+        server = None
+        try:
+            dev = random.Random(seed).choices([materialize(r) for r in load_split(suite, "development")], k=128)
+            server = Server(ck, tok, m, "cuda", release_date="-")
+            try:
+                res = _measure_concurrent(server, m, tok, dev, 16)
+            finally:
+                with server.lock:
+                    server.prefix_cache.clear()
+                server.close()
+                atexit.unregister(server.close)
+                server = None
+            report["graphs_off_decision_v7"] = {
+                "cuda_graphs": False,
+                "suite": suite,
+                "split": "development",
+                "seed": seed,
+                "n": len(dev),
+                "concurrency": 16,
+                **res,
+            }
+            print("graphs_off_decision_v7", report["graphs_off_decision_v7"], flush=True); save()
+        finally:
+            del server, m
+            gc.collect()
+            empty_cache("cuda")
+        return report
+
+    raise ValueError(f"unknown eager-batch arm: {arm!r}")
+
+
+def eager_batch(run, suite, out, seed=0, reps=10):
+    """--eager-batch: deterministic benchmarks for cross-request eager batching on CUDA (bf16, fused), running the
+    graphs-on and graphs-off arms in separate subprocesses so no model weights or atexit-held Server state carry over:
+    (1) mixed short + long row (graphs ON, n=64, c=16),
+    (2) equal-length cached-row boundary (graphs ON, two 5,000-tok states + two 3,000-tok rows via probs_batch),
+    (3) graphs-off CUDA serving (decision-v7 dev, n=128, seed=0, c=16). Writes <out>/report.json."""
+    out_dir = Path(out)
+    script = str(Path(__file__).resolve())
+    arms = {}
+    for arm in ("graphs_on", "graphs_off"):
+        subprocess.run([sys.executable, script, "--run", str(run), "--suite", suite, "--reps", str(reps),
+                        "--out", str(out_dir), "--eager-batch", "--eager-batch-arm", arm], check=True)
+        arms[arm] = read_json(out_dir / f"{arm}.json")
+    report = {k: v for k, v in arms["graphs_on"].items() if k != "arm"}
+    report["graphs_off"] = arms["graphs_off"]["graphs_off"]
+    report["graphs_off_decision_v7"] = arms["graphs_off"]["graphs_off_decision_v7"]
+    write_json(out_dir / "report.json", report)
     return report
 
 
@@ -424,6 +459,7 @@ def main():
     ap.add_argument("--isolation", action="store_true", help="also measure question isolation in the served precision")
     ap.add_argument("--state_tokens", default="", help="comma-separated state lengths: only the long-state latency and memory read (long_states), --reps records each")
     ap.add_argument("--eager-batch", action="store_true", help="cross-request eager batching workloads (mixed short+long row, equal-length cached-row boundary, graphs-off CUDA serving)")
+    ap.add_argument("--eager-batch-arm", default="all", choices=["all", "graphs_on", "graphs_off"], help="which arm of --eager-batch to run (default 'all' runs graphs_on and graphs_off in separate subprocesses)")
     a = ap.parse_args()
     if a.state_tokens:
         Path(a.out).mkdir(parents=True, exist_ok=True)
@@ -432,8 +468,11 @@ def main():
         return
     if a.eager_batch:
         Path(a.out).mkdir(parents=True, exist_ok=True)
-        report = eager_batch(Checkpoint(a.run), a.suite, a.out, reps=a.reps)
-        print(json.dumps(report, indent=1)); write_json(Path(a.out) / "report.json", report)
+        if a.eager_batch_arm == "all":
+            report = eager_batch(a.run, a.suite, a.out, reps=a.reps)
+            print(json.dumps(report, indent=1))
+        else:
+            _eager_batch_arm(Checkpoint(a.run), a.suite, a.out, arm=a.eager_batch_arm, reps=a.reps)
         return
     raw = [r for r in load_split(a.suite, "development") if r["_meta"]["variant"] == "clean"][: a.n]
     recs = [materialize(r) for r in raw]

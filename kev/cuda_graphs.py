@@ -52,9 +52,9 @@ GRAPH_ROW = 1024       # longest question-row bucket the row pass graphs
 GRAPH_ROWS = 32        # question rows per graphed pass; more run as several replays
 GRAPH_STATES = 16      # states per state pass: the bank's entries
 BANK_WIDTH = 4096      # positions per bank entry (states are right-aligned in it; about 2 GB for 16 entries on Kev-4B and 9B)
-EAGER_MASK_ELEMENTS = GRAPH_STATES * GRAPH_STATE * GRAPH_STATE   # 16M elements (~32 MiB bf16): ceiling for 4D eager
-                       # attention masks, matching the largest graphed state pass (unequal state groups, and all cached
-                       # row chunks because Transformers builds a dense causal SDPA mask whenever Sr > 0 and Lb > 1)
+EAGER_MASK_ELEMENTS = GRAPH_STATES * GRAPH_STATE * GRAPH_STATE   # 16M elements (~32 MiB bf16): batching limit for 4D
+                       # eager attention masks, matching the largest graphed state pass (bounds how unequal states and
+                       # cached rows are grouped together; a single item over the limit still runs alone, matching probs_one)
 GRAPHS_KEPT = 256      # captured graphs kept, least recently used evicted (a busy server met ~160 on mixed traffic)
 PASS_TOKENS = 256      # tokens a pass costs however few it holds: below about this many, a pass is bound by reading the
                        # weights, not by compute (bf16 GEMMs: peak FLOP/s over memory bandwidth is ~200-400 on H100, H200, B200, L40S)
@@ -84,7 +84,7 @@ def length_groups(lengths, cap, max_tokens=None, max_mask_elements=None):
     For eager passes (max_tokens set): exact padding (no buckets), a fixed PASS_TOKENS weight-read cost per pass (so
     consecutive items merge while their padding stays under PASS_TOKENS), at most max_tokens per pass (or one
     over-budget item alone), and when max_mask_elements is set, unequal-length groups whose n * L^2 dense mask would
-    exceed that ceiling stay split (falling back to single-item mask-free passes). Optimal among groupings of
+    exceed that batching limit stay split (falling back to single-item mask-free passes). Optimal among groupings of
     consecutive lengths (ties keep larger passes)."""
     order = sorted(range(len(lengths)), key=lengths.__getitem__)
     padded = [lengths[i] if max_tokens else bucket(lengths[i]) for i in order]
@@ -256,9 +256,10 @@ def _run_eager_row_chunk(lm, pad_id, part, out, device, dtype):
 
 @torch.no_grad()
 def _eager_rows(lm, pad_id, rows, out, device, dtype):
-    """Batched eager row passes for rows = [(_Row, layer_pairs, slot), ...], grouped by length within ROW_PASS_TOKENS
-    and EAGER_MASK_ELEMENTS. The mask cap applies to all cached rows, including equal-length ones, because Transformers
-    still builds a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1."""
+    """Batched eager row passes for rows = [(_Row, layer_pairs, slot), ...], grouped by length with ROW_PASS_TOKENS and
+    EAGER_MASK_ELEMENTS as batching limits: the mask limit bounds how cached rows are grouped (including equal-length
+    ones, because Transformers still builds a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1),
+    while any single row whose own mask exceeds EAGER_MASK_ELEMENTS runs alone (batch of one, matching probs_one)."""
     if not rows: return
     for idx in length_groups([len(r.ids) for r, _, _ in rows], GRAPH_ROWS, max_tokens=ROW_PASS_TOKENS):
         Lb, Sr = max(len(rows[i][0].ids) for i in idx), max(rows[i][0].state_len for i in idx)
@@ -296,7 +297,8 @@ def _run_eager_group(lm, pad_id, requests, g_reqs, at, out, caches, device, dtyp
 def run_batch(lm, pad_id, requests, graphs=None):
     """Cross-request batched serving for hybrid backbones -> (picked hidden states [sum picks, d] fp32; per-request cache
     or None). Passes that fit `graphs` (when present) replay CUDA graphs; longer states/rows and graph-off runs batch
-    eagerly with the same left-padded state and right-aligned row masks within ROW_PASS_TOKENS and EAGER_MASK_ELEMENTS."""
+    eagerly with the same left-padded state and right-aligned row masks, using ROW_PASS_TOKENS and EAGER_MASK_ELEMENTS
+    as batching limits (a single item over either limit runs alone)."""
     at = [0]
     for r in requests: at.append(at[-1] + sum(map(len, r.picks)))
     device, dtype = next(lm.parameters()).device, next(lm.parameters()).dtype

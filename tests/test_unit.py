@@ -664,9 +664,9 @@ def test_run_batch_routing_dispatch_and_oom_cleanup(tiny_model, monkeypatch):
 
 
 def test_eager_rows_caps_mask_elements_for_equal_and_padded_rows(tiny_model, monkeypatch):
-    """_eager_rows enforces EAGER_MASK_ELEMENTS for both equal-length and padded cached rows (Transformers still builds
-    a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1), batches N=2 at the cap, and matches
-    serial probs_one within 1e-5."""
+    """_eager_rows applies EAGER_MASK_ELEMENTS as a batching limit for both equal-length and padded cached rows
+    (Transformers still builds a dense (N, 1, Lb, Sr + Lb) causal SDPA mask whenever Sr > 0 and Lb > 1), batches N=2
+    at the limit, splits above it, and matches serial probs_one within 1e-5."""
     import kev.cuda_graphs as cg
     from kev.model import rows_of
     tok, m = tiny_model
@@ -716,6 +716,51 @@ def test_eager_rows_caps_mask_elements_for_equal_and_padded_rows(tiny_model, mon
                 assert row_groups == [2] and seen_chunks == want_chunks and seen_masks == want_masks
                 for ref, p in zip(refs, got):
                     assert all((a - b).abs().max() < 1e-5 for a, b in zip(ref, p))
+
+
+def test_eager_rows_runs_single_row_over_mask_limit_alone(tiny_model, monkeypatch):
+    """EAGER_MASK_ELEMENTS is a batching limit, not a hard per-row ceiling: a single cached row whose own
+    Lb * (Sr + Lb) mask exceeds EAGER_MASK_ELEMENTS still runs alone (batch of one, matching probs_one), and two such
+    rows never batch together."""
+    import kev.cuda_graphs as cg
+    from kev.model import rows_of
+    tok, m = tiny_model
+    q_a = {"instr": "which team is the customer charged twice", "options": ["billing", "shipping"], "label": 0}
+    q_b = {"instr": "which team is the customer charged twice", "options": ["shipping", "billing"], "label": 0}
+    recs = [{"state": "it it it billing", "questions": [q_a]},
+            {"state": "it it it shipping", "questions": [q_b]}]
+    encs = [m.encode(tok, r) for r in recs]
+    splits = [rows_of(e) for e in encs]
+    Sr, Lb = len(splits[0][0]), len(splits[0][2][0]["ids"])
+    single_mask = Lb * (Sr + Lb)
+    assert single_mask > 1 and len(splits[1][0]) == Sr and len(splits[1][2][0]["ids"]) == Lb
+
+    orig_forward = m.lm.forward
+    with torch.no_grad():
+        refs = [m.probs(e) for e in encs]
+        cached = [m.prefix(e)[1] for e in encs]
+        reqs = [cg.Request(S, Sp, [(r["ids"], r["pos"]) for r in rows], c, True, [[r["decide"], *r["opts"]] for r in rows])
+                for (S, Sp, rows), c in zip(splits, cached)]
+
+        # Both a single over-limit row alone and a pair of over-limit rows fall back to batch-of-one chunks.
+        for batch_reqs, batch_splits, batch_refs, want_chunks, want_masks in (
+            (reqs[:1], splits[:1], refs[:1], [1], [False]),
+            (reqs, splits, refs, [1, 1], [False, False]),
+        ):
+            seen_chunks, seen_masks = [], []
+            with monkeypatch.context() as mp:
+                mp.setattr(cg, "EAGER_MASK_ELEMENTS", single_mask - 1)   # mask_step == 0 -> step = max(1, 0) == 1
+                def tracked_forward(*args, **kwargs):
+                    seen_chunks.append(kwargs["input_ids"].shape[0])
+                    seen_masks.append(kwargs["attention_mask"] is not None)
+                    return orig_forward(*args, **kwargs)
+                mp.setattr(m.lm, "forward", tracked_forward)
+                X, _ = cg.run_batch(m.lm, m.pad_id, batch_reqs, graphs=None)
+            ps = iter(m._readout_many(X, [len(r["opts"]) for _, _, rows in batch_splits for r in rows]))
+            got = [[next(ps) for _ in rows] for _, _, rows in batch_splits]
+            assert seen_chunks == want_chunks and seen_masks == want_masks
+            for ref, p in zip(batch_refs, got):
+                assert all((a - b).abs().max() < 1e-5 and a.argmax() == b.argmax() for a, b in zip(ref, p))
 
 
 def test_eager_rows_drops_chunk_scratch_before_next_chunk(tiny_model, monkeypatch):
