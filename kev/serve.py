@@ -49,6 +49,15 @@ class PrefixCache:
     misses: int = 0
     oom_retries: int = 0   # batches that ran out of device memory with states cached, dropped them and ran again (Server._run)
 
+    # The model thread owns the entries. Readers see only a completed (states, tokens) pair.
+    occupancy: tuple[int, int] = field(init=False)
+
+    def __post_init__(self):
+        self._publish_occupancy()
+
+    def _publish_occupancy(self):
+        self.occupancy = (len(self.entries), sum(len(key[0]) for key in self.entries))
+
     def plan(self, encs):
         """-> (key per request, None when its state is not cached; its cached prefix or None; whether to keep a new one)."""
         lengths = [enc["seg"].count(0) for enc in encs]
@@ -76,6 +85,7 @@ class PrefixCache:
                 order.pop(key, None); order[key] = None
         while self.over(order):
             key = next(iter(order)); del order[key]; self.entries.pop(key, None)
+        self._publish_occupancy()
 
     def store(self, keys, cached, prefixes):
         """Record hits and misses, and (re)insert the batch's prefixes in order: most recently used last."""
@@ -85,9 +95,11 @@ class PrefixCache:
             if new is None: continue
             self.entries.pop(key, None); self.entries[key] = new
             while self.over(self.entries): self.entries.pop(next(iter(self.entries)))
+        self._publish_occupancy()
 
     def clear(self):
         self.entries.clear()
+        self._publish_occupancy()
 
 
 @dataclass
@@ -303,13 +315,16 @@ def models():
     a client may ignore: the run, the base, the device, the backend and precision, the temperature, prefix-cache stats."""
     s = server()
     ck, meta = s.checkpoint, s.checkpoint.meta
+    cache = s.prefix_cache
+    cached_states, cached_tokens = cache.occupancy
     card = {"description": f"Kev pointer head on {meta.base}, serving {ck.requested} at temperature {s.model.head.temperature:.2f}",
             "release_date": s.release_date,
             "run": ck.requested, "base": meta.base, "lora": meta.lora, "device": s.device, "backend": s.model.backend, "dtype": s.model.dtype,
             "temperature": s.model.head.temperature, "max_state_tokens": SERVE_MAX_STATE, "truncate_states": s.truncate_states,
             "cuda_graphs": graphs.stats() if (graphs := getattr(s.model, "graphs", None)) else None,
-            "prefix_cache": {"size": s.prefix_cache.size, "min_state_tokens": s.prefix_cache.min_tokens, "max_tokens": s.prefix_cache.max_tokens, "hits": s.prefix_cache.hits,
-                             "misses": s.prefix_cache.misses, "cached_states": len(s.prefix_cache.entries), "oom_retries": s.prefix_cache.oom_retries},
+            "prefix_cache": {"size": cache.size, "min_state_tokens": cache.min_tokens, "max_tokens": cache.max_tokens, "hits": cache.hits,
+                             "misses": cache.misses, "cached_states": cached_states, "cached_tokens": cached_tokens,
+                             "oom_retries": cache.oom_retries},
             "batches": {"count": s.batches, "requests": s.batched_requests, "queued": s.queue.qsize()}}
     return {"models": [{"name": name, **card} for name in MODEL_NAMES]}
 
