@@ -594,6 +594,94 @@ def test_serve_date_facts_refuses_too_many_dates(tiny_serve, monkeypatch):
     assert code == 422 and "more than 128 distinct dates" in body["detail"] and "token limit" not in body["detail"]
 
 
+def test_serve_refuses_oversized_body_before_parsing(tiny_model, monkeypatch):
+    """MAX_BODY_BYTES refuses oversized HTTP bodies with 413 before JSON parsing or tokenization, both by Content-Length
+    and on chunked streams without Content-Length; 0 disables it, and bearer auth still rejects unauthenticated callers first."""
+    import json
+    from fastapi.testclient import TestClient
+    from kev import serve
+    tok, model = tiny_model
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        monkeypatch.setattr(serve, "server", lambda: s)
+        monkeypatch.setattr(serve, "MAX_BODY_BYTES", 256)
+        small = json.dumps(request(1)).encode()
+        assert len(small) <= 256
+        big = json.dumps(request(200)).encode()
+        assert len(big) > 256
+        with TestClient(serve.app) as client:
+            assert client.post("/v1/systemone", content=small, headers={"content-type": "application/json"}).status_code == 200
+            r = client.post("/v1/systemone", content=big, headers={"content-type": "application/json"})
+            assert r.status_code == 413 and "256 bytes" in r.json()["detail"] and "x-typesafe-request-id" in r.headers
+
+            # Chunked stream (no Content-Length) returns 413 through the full middleware stack, and at the ASGI layer
+            # _BodyLimitMiddleware stops pulling chunks as soon as seen > limit.
+            rc = client.post("/v1/systemone", content=iter((b"{" + b" " * 150, b" " * 150, b'"tail": 1}')), headers={"content-type": "application/json"})
+            assert rc.status_code == 413 and "256 bytes" in rc.json()["detail"] and "x-typesafe-request-id" in rc.headers
+
+            # Bearer auth runs before the body check so unauthenticated callers still get 401.
+            monkeypatch.setattr(serve, "API_KEY", "secret-key")
+            ra = client.post("/v1/systemone", content=big, headers={"content-type": "application/json"})
+            assert ra.status_code == 401
+            monkeypatch.setattr(serve, "API_KEY", None)
+
+            # 0 disables the cap (the tiny server then runs admission and returns 200/422, not 413).
+            monkeypatch.setattr(serve, "MAX_BODY_BYTES", 0)
+            r0 = client.post("/v1/systemone", content=big, headers={"content-type": "application/json"})
+            assert r0.status_code != 413
+
+        # Direct ASGI check: chunked receive() stops on the chunk that crosses limit; chunk 3 is never pulled.
+        import asyncio
+        monkeypatch.setattr(serve, "MAX_BODY_BYTES", 256)
+        chunks = iter([
+            {"type": "http.request", "body": b"{" + b" " * 150, "more_body": True},
+            {"type": "http.request", "body": b" " * 150, "more_body": True},
+            {"type": "http.request", "body": b'"never_read": 1}', "more_body": False},
+        ])
+        pulled, sent = 0, []
+        async def fake_receive():
+            nonlocal pulled
+            pulled += 1
+            return next(chunks)
+        async def fake_send(msg):
+            sent.append(msg)
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                 "scheme": "http", "path": "/v1/systemone", "raw_path": b"/v1/systemone", "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")]}
+        asyncio.run(serve.app(scope, fake_receive, fake_send))
+        assert pulled == 2 and any(m.get("status") == 413 for m in sent)
+    finally:
+        s.close()
+
+
+def test_serve_answer_async_offloads_admit_off_event_loop(tiny_model, monkeypatch):
+    """answer_async runs prepare/to_record/submit in a worker thread so blocking preprocessing or tokenization does not
+    freeze the asyncio event loop, while still propagating 422 HTTPExceptions cleanly."""
+    import asyncio, threading
+    from fastapi import HTTPException
+    from kev import serve
+    tok, model = tiny_model
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        loop_tid = threading.get_ident()
+        seen_tids = []
+        orig_admit = s._admit
+        def spy_admit(req):
+            seen_tids.append(threading.get_ident())
+            return orig_admit(req)
+        monkeypatch.setattr(s, "_admit", spy_admit)
+        req = SystemOneRequest.model_validate(request(2))
+        body = asyncio.run(s.answer_async(req))
+        assert "answers" in body and len(seen_tids) == 1 and seen_tids[0] != loop_tid
+
+        bad = SystemOneRequest.model_validate({**request(2), "state": _nested(600)})
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(s.answer_async(bad))
+        assert exc.value.status_code == 422 and "32 levels" in exc.value.detail
+    finally:
+        s.close()
+
+
 def test_serve_models_card_reports_the_state_limit(tiny_model, monkeypatch):
     from fastapi.testclient import TestClient
     from kev import serve

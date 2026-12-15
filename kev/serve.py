@@ -5,7 +5,8 @@ Run: uv run --extra serve python -m kev.serve --run runs/kev --port 8008
 TypeSafe-compatible: POST /v1/systemone, GET /v1/models, the `x-typesafe-request-id` response header, and bearer auth
 when KEV_API_KEY is set (unset = open server, the local default). Demo extras: POST /v1/systemone/permute (one Choice
 under several option orders) and POST /v1/systemone/separate (each question in its own pass, for the packed-vs-separate
-comparison). KEV_PREFIX_CACHE / KEV_PREFIX_MIN_TOKENS / KEV_PREFIX_MAX_TOKENS size the state-prefix cache; KEV_DATE_FACTS=1 opts into the
+comparison). KEV_PREFIX_CACHE / KEV_PREFIX_MIN_TOKENS / KEV_PREFIX_MAX_TOKENS size the state-prefix cache; KEV_MAX_BODY_BYTES caps
+HTTP request bodies (413 before JSON parsing or tokenization); KEV_DATE_FACTS=1 opts into the
 date preprocessing (api.prepare_request, which also bounds how deeply request values may nest). A state over kev.model.SERVE_MAX_STATE tokens is refused with a 422 (kev.model.admit);
 KEV_TRUNCATE_STATES=1 reads its first SERVE_MAX_STATE tokens instead, and then every response says whether it did. Backend
 and precision follow LoadOptions (KEV_BACKEND, KEV_DTYPE, ...): on Apple Silicon a hybrid checkpoint runs on MLX
@@ -31,6 +32,7 @@ PREFIX_MAX_TOKENS = int(os.environ.get("KEV_PREFIX_MAX_TOKENS", "65536"))  # sta
 DATE_FACTS = os.environ.get("KEV_DATE_FACTS", "0") == "1"
 TRUNCATE_STATES = os.environ.get("KEV_TRUNCATE_STATES", "0") == "1"    # unset = a state over SERVE_MAX_STATE tokens gets a 422; 1 = read its first SERVE_MAX_STATE tokens, and every response says whether it did (truncated, usage.state_tokens / state_tokens_used)
 API_KEY = os.environ.get("KEV_API_KEY")                                  # unset = open server; set = require Authorization: Bearer <key>, as the TypeSafe clients always send
+MAX_BODY_BYTES = int(os.environ.get("KEV_MAX_BODY_BYTES", str(4 * 1024 * 1024)))   # HTTP request body limit in bytes (4 MiB; 0 disables): refused with 413 before JSON parsing or tokenization
 MAX_BATCH = 64                                                           # requests the model thread takes at once (kev.cuda_graphs splits them to fit its buffers)
 MODEL_NAMES = ("kev-latest", "jev-latest")                               # both names serve this checkpoint; jev-latest is the TypeSafe SDK default model, so an unconfigured client works
 
@@ -197,16 +199,22 @@ class Server:
         while graphs is not None and graphs.capture_due(idle=True): time.sleep(0.01)
         with self.lock: pass                                   # a capture in progress finishes
 
+    def _admit(self, req):
+        """Preprocess, encode and queue one request (CPU-bound: JSON walk, optional date_facts, tokenization)."""
+        rec, meta = to_record(prepare(req))
+        return meta, self.submit(rec)
+
     def answer(self, req):
         """The /v1/systemone response body for one request."""
-        rec, meta = to_record(prepare(req))
-        return self._body(req, meta, *self.probs(rec))
+        meta, fut = self._admit(req)
+        return self._body(req, meta, *fut.result())
 
     async def answer_async(self, req):
-        """answer() for the event loop: a request waiting on the model thread holds no worker thread, so a container takes
-        as many concurrent requests as its batches can absorb (FastAPI runs sync endpoints on a 40-thread pool)."""
-        rec, meta = to_record(prepare(req))
-        return self._body(req, meta, *await asyncio.wrap_future(self.submit(rec)))
+        """answer() for the event loop: preprocessing and tokenization run in a worker thread so one heavy request
+        does not stall the loop, and once queued the coroutine holds no worker thread while the model runs
+        (FastAPI runs sync endpoints on a 40-thread pool)."""
+        meta, fut = await asyncio.to_thread(self._admit, req)
+        return self._body(req, meta, *await asyncio.wrap_future(fut))
 
     def _body(self, req, meta, ps, m):
         """The TypeSafe body. A server that may truncate (truncate_states) also says, on every response, whether it did:
@@ -227,7 +235,61 @@ def prepare(req):
     except ValueError as e: raise HTTPException(422, str(e)) from e
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
+class _BodyLimitMiddleware:
+    """Refuse HTTP bodies over MAX_BODY_BYTES with 413 before FastAPI buffers, parses JSON or tokenizes."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        limit = MAX_BODY_BYTES
+        if scope["type"] != "http" or limit <= 0:
+            await self.app(scope, receive, send)
+            return
+        too_large = lambda: JSONResponse({"detail": f"request body exceeds {limit:,} bytes (KEV_MAX_BODY_BYTES)"}, 413)
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"content-length":
+                try:
+                    if int(v) > limit:
+                        await too_large()(scope, receive, send)
+                        return
+                except ValueError:
+                    pass
+        seen, exceeded, started = 0, False, False
+
+        async def limited_receive():
+            nonlocal seen, exceeded
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > limit:
+                    exceeded = True
+                    raise _BodyTooLarge
+            return msg
+
+        async def tracked_send(msg):
+            nonlocal started
+            if exceeded:
+                return
+            if msg["type"] == "http.response.start":
+                started = True
+            await send(msg)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if started:
+                raise
+        if exceeded and not started:
+            await too_large()(scope, receive, send)
+
+
 app = FastAPI(title="kev")
+app.add_middleware(_BodyLimitMiddleware)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"], expose_headers=["x-typesafe-request-id", "server-timing"])
 
 
