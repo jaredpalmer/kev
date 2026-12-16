@@ -199,22 +199,16 @@ class Server:
         while graphs is not None and graphs.capture_due(idle=True): time.sleep(0.01)
         with self.lock: pass                                   # a capture in progress finishes
 
-    def _admit(self, req):
-        """Preprocess, encode and queue one request (CPU-bound: JSON walk, optional date_facts, tokenization)."""
-        rec, meta = to_record(prepare(req))
-        return meta, self.submit(rec)
-
     def answer(self, req):
         """The /v1/systemone response body for one request."""
-        meta, fut = self._admit(req)
-        return self._body(req, meta, *fut.result())
+        rec, meta = to_record(prepare(req))
+        return self._body(req, meta, *self.probs(rec))
 
     async def answer_async(self, req):
-        """answer() for the event loop: preprocessing and tokenization run in a worker thread so one heavy request
-        does not stall the loop, and once queued the coroutine holds no worker thread while the model runs
-        (FastAPI runs sync endpoints on a 40-thread pool)."""
-        meta, fut = await asyncio.to_thread(self._admit, req)
-        return self._body(req, meta, *await asyncio.wrap_future(fut))
+        """answer() for the event loop: a request waiting on the model thread holds no worker thread, so a container takes
+        as many concurrent requests as its batches can absorb (FastAPI runs sync endpoints on a 40-thread pool)."""
+        rec, meta = to_record(prepare(req))
+        return self._body(req, meta, *await asyncio.wrap_future(self.submit(rec)))
 
     def _body(self, req, meta, ps, m):
         """The TypeSafe body. A server that may truncate (truncate_states) also says, on every response, whether it did:

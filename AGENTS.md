@@ -319,8 +319,7 @@ Title Case sections, API tables, Authors + License); model cards are formal.
     `truncate_states`. No per-request switch: TypeSafe's own endpoint would ignore it. Benchmarks never truncate (`LocalPredictor` encodes strictly within the suite's context);
     `--remote` turns an endpoint's 400/413/422 into `ContextOverflow` at once (rejected under `skip_overlong`, else a clean stop), retries only 408/429/5xx and connection errors.
     Before admission, kev.serve (`_BodyLimitMiddleware`, `KEV_MAX_BODY_BYTES`, 4 MiB default, `0` disables) refuses oversized HTTP bodies with 413 before JSON
-    parsing or tokenization (both `Content-Length` and chunked streams), and `answer_async` offloads `prepare`/`to_record`/`admit` via `asyncio.to_thread` so
-    one heavy request does not stall the event loop while keeping no worker thread held during the GPU pass.
+    parsing or tokenization (declared `Content-Length`, missing `Content-Length`, and under-declared `Content-Length` streams).
     Before admission, kev.serve (`prepare`) and the Space also run `kev.api.prepare_request`: a state, instruction or criterion nested more than `MAX_DEPTH` = 32
     levels deep is a 422 (`gr.Error` in the Space; render pads every line by its depth and recurses once per level), and with date facts on so is a state with more
     than `MAX_DATES` = 128 distinct dates, whose 8,128+ pairwise sentences are past the state limit anyway. Benchmarks and builders call `with_date_facts` unbounded.
