@@ -594,6 +594,145 @@ def test_serve_date_facts_refuses_too_many_dates(tiny_serve, monkeypatch):
     assert code == 422 and "more than 128 distinct dates" in body["detail"] and "token limit" not in body["detail"]
 
 
+def test_serve_refuses_oversized_body_before_parsing(tiny_model, monkeypatch):
+    """The default 4 MiB body cap refuses oversized HTTP bodies with 413 before JSON parsing or tokenization
+    (declared Content-Length, missing Content-Length, and under-declared Content-Length), keeps the detail envelope
+    and response headers, and lets bearer auth reject unauthenticated callers first."""
+    import asyncio, json, re
+    from fastapi.testclient import TestClient
+    from kev import serve
+    tok, model = tiny_model
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        monkeypatch.setattr(serve, "server", lambda: s)
+        reached = []
+        orig_prepare, orig_admit = serve.prepare, serve.admit
+        def spy_prepare(req):
+            reached.append("prepare")
+            return orig_prepare(req)
+        def spy_admit(*a, **kw):
+            reached.append("admit")
+            return orig_admit(*a, **kw)
+        monkeypatch.setattr(serve, "prepare", spy_prepare)
+        monkeypatch.setattr(serve, "admit", spy_admit)
+
+        limit = 4 * 1024 * 1024
+        base = json.dumps(request(1)).encode()
+        at_limit = base + b" " * (limit - len(base))
+        over_limit = at_limit + b" "
+        assert len(at_limit) == limit and len(over_limit) == limit + 1
+
+        with TestClient(serve.app) as client:
+            ok = client.post("/v1/systemone", content=at_limit, headers={"content-type": "application/json"})
+            assert ok.status_code == 200 and reached == ["prepare", "admit"]
+            reached.clear()
+
+            # Declared Content-Length over 4 MiB -> 413 without parsing or admission, preserving envelope & headers.
+            r = client.post("/v1/systemone", content=over_limit,
+                            headers={"content-type": "application/json", "origin": "https://example.com", "x-typesafe-request-id": "req-cap-1"})
+            assert r.status_code == 413 and "KEV_MAX_BODY_BYTES" in r.json()["detail"]
+            assert r.headers["x-typesafe-request-id"] == "req-cap-1"
+            assert re.fullmatch(r"app;dur=\d+\.\d", r.headers["server-timing"])
+            assert r.headers["access-control-allow-origin"] == "*"
+            assert reached == []
+
+            # Chunked stream (no Content-Length) over 4 MiB -> 413 with the same envelope and headers.
+            half = b" " * (limit // 2)
+            rc = client.post("/v1/systemone", content=iter((base, half, half)),
+                             headers={"content-type": "application/json", "origin": "https://example.com"})
+            assert rc.status_code == 413 and "detail" in rc.json()
+            assert rc.headers["x-typesafe-request-id"] and re.fullmatch(r"app;dur=\d+\.\d", rc.headers["server-timing"])
+            assert rc.headers["access-control-allow-origin"] == "*"
+            assert reached == []
+
+            # Bearer auth runs outside the body cap: unauthenticated callers get 401, authenticated ones get 413.
+            monkeypatch.setattr(serve, "API_KEY", "secret-key")
+            ra = client.post("/v1/systemone", content=over_limit, headers={"content-type": "application/json"})
+            assert ra.status_code == 401 and reached == []
+            rb = client.post("/v1/systemone", content=over_limit,
+                             headers={"content-type": "application/json", "authorization": "Bearer secret-key"})
+            assert rb.status_code == 413 and reached == []
+            monkeypatch.setattr(serve, "API_KEY", None)
+
+        # Direct ASGI check: both missing Content-Length and under-declared Content-Length stop reading on chunk 2
+        # (chunk 3 is never pulled) and return 413 without invoking prepare/admit.
+        for extra_headers in ([], [(b"content-length", b"64")]):
+            chunks = iter([
+                {"type": "http.request", "body": base + b" " * (limit // 2), "more_body": True},
+                {"type": "http.request", "body": b" " * (limit // 2), "more_body": True},
+                {"type": "http.request", "body": b" ", "more_body": False},
+            ])
+            pulled, sent = 0, []
+            async def fake_receive():
+                nonlocal pulled
+                pulled += 1
+                return next(chunks)
+            async def fake_send(msg):
+                sent.append(msg)
+            scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                     "scheme": "http", "path": "/v1/systemone", "raw_path": b"/v1/systemone", "query_string": b"",
+                     "headers": [(b"content-type", b"application/json"), (b"x-typesafe-request-id", b"req-stream"), *extra_headers]}
+            asyncio.run(serve.app(scope, fake_receive, fake_send))
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            resp_headers = {k.decode(): v.decode() for k, v in start["headers"]}
+            resp_body = json.loads(b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body"))
+            assert pulled == 2 and start["status"] == 413 and "detail" in resp_body
+            assert resp_headers["x-typesafe-request-id"] == "req-stream"
+            assert re.fullmatch(r"app;dur=\d+\.\d", resp_headers["server-timing"])
+            assert reached == []
+    finally:
+        s.close()
+
+
+def test_serve_max_body_bytes_env_var():
+    """KEV_MAX_BODY_BYTES sets a custom byte limit and 0 disables the default 4 MiB cap."""
+    import os, subprocess, sys
+
+    custom = (
+        "import asyncio, json\n"
+        "from fastapi.testclient import TestClient\n"
+        "from kev import serve\n"
+        "at = b'{\"x\":\"' + b'a' * 248 + b'\"}'\n"
+        "over = at + b' '\n"
+        "assert len(at) == 256 and len(over) == 257\n"
+        "with TestClient(serve.app) as client:\n"
+        "    assert client.post('/v1/systemone', content=at, headers={'content-type': 'application/json'}).status_code == 422\n"
+        "    r = client.post('/v1/systemone', content=over, headers={'content-type': 'application/json'})\n"
+        "    assert r.status_code == 413 and '256 bytes' in r.json()['detail']\n"
+        "    rc = client.post('/v1/systemone', content=iter((b'{' + b' ' * 150, b' ' * 150, b'}')), headers={'content-type': 'application/json'})\n"
+        "    assert rc.status_code == 413 and '256 bytes' in rc.json()['detail']\n"
+        "chunks = iter([\n"
+        "    {'type': 'http.request', 'body': b'{' + b' ' * 150, 'more_body': True},\n"
+        "    {'type': 'http.request', 'body': b' ' * 150, 'more_body': True},\n"
+        "    {'type': 'http.request', 'body': b'}', 'more_body': False},\n"
+        "])\n"
+        "pulled, sent = [0], []\n"
+        "async def recv():\n"
+        "    pulled[0] += 1\n"
+        "    return next(chunks)\n"
+        "async def send(m): sent.append(m)\n"
+        "scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST',\n"
+        "         'scheme': 'http', 'path': '/v1/systemone', 'raw_path': b'/v1/systemone', 'query_string': b'',\n"
+        "         'headers': [(b'content-type', b'application/json'), (b'content-length', b'10')]}\n"
+        "asyncio.run(serve.app(scope, recv, send))\n"
+        "assert pulled[0] == 2 and any(m.get('status') == 413 for m in sent)\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    res = subprocess.run([sys.executable, "-c", custom], cwd=root, env={**os.environ, "KEV_MAX_BODY_BYTES": "256"}, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+    disabled = (
+        "from fastapi.testclient import TestClient\n"
+        "from kev import serve\n"
+        "body = b'{\"x\":1}' + b' ' * (4 * 1024 * 1024)\n"
+        "with TestClient(serve.app) as client:\n"
+        "    r = client.post('/v1/systemone', content=body, headers={'content-type': 'application/json'})\n"
+        "    assert r.status_code == 422\n"
+    )
+    res0 = subprocess.run([sys.executable, "-c", disabled], cwd=root, env={**os.environ, "KEV_MAX_BODY_BYTES": "0"}, capture_output=True, text=True)
+    assert res0.returncode == 0, res0.stderr
+
+
 def test_serve_models_card_reports_the_state_limit(tiny_model, monkeypatch):
     from fastapi.testclient import TestClient
     from kev import serve
