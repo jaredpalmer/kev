@@ -20,7 +20,7 @@ RULES = [
     ("whether a checkpoint is a LoRA adapter or full weights, and where its shards are, is kev.checkpoint.Checkpoint.full / shards (the loader rule)",
      r"glob\(\"model\*\.safetensors\"\)|adapter_config\.json\"\)\.exists\(\)", {"kev/checkpoint.py"}),
     ("a checkpoint becomes a model only through kev.checkpoint (Checkpoint.load picks the torch or MLX implementation)",
-     r"MLXDecisionModel\(|merge_lora\(", {"kev/checkpoint.py", "kev/mlx_model.py", "tests/test_mlx.py"}),
+     r"MLXDecisionModel\(|merge_lora\(", {"kev/checkpoint.py", "kev/mlx_model.py", "kev/mlx_export.py", "tests/test_mlx.py"}),   # mlx_export folds an adapter into a standalone build and loads it
     ("option keys come from kev.api.question_keys",
      r"\[\s*\"false\"\s*,\s*\"true\"\s*\]|\[str\(i\) for i in range\(len\(", {"kev/api.py", "tests/test_unit.py"}),   # the unit test pins the contract
     ("the training context is kev.model.MAX_STATE/MAX_BRANCH/MAX_PACKED, lifted only through kev.model.training_context (kev.suite.CONTEXT in manifests), and kev.model.fits",
