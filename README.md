@@ -301,6 +301,7 @@ A request may carry any number of questions. The server runs them a token budget
 | `KEV_DTYPE=fp32` | Serve the exact fp32 path the evaluations use (bf16 is the default on GPUs) |
 | `KEV_API_KEY` | Require a bearer key |
 | `KEV_MAX_BODY_BYTES` | Cap HTTP request bodies in bytes (default `4194304`, 4 MiB; `0` disables); larger bodies get a 413 before JSON parsing or tokenization |
+| `KEV_MAX_PENDING_ADMISSIONS` | Maximum requests waiting for or running preprocessing and tokenization on `/v1/systemone` (default `64` per server). Excess requests get a 503. A cancelled request keeps its slot until preprocessing finishes. |
 
 ## How It Works
 
