@@ -111,11 +111,13 @@ class Server:
     truncate_states: bool = field(default_factory=lambda: TRUNCATE_STATES)   # KEV_TRUNCATE_STATES; off: an over-length state is refused (kev.model.admit)
 
     def __post_init__(self):
+        limit = int(os.environ.get("KEV_MAX_PENDING_ADMISSIONS", str(MAX_BATCH)))
+        if limit < 1: raise ValueError("KEV_MAX_PENDING_ADMISSIONS must be at least 1")
+        self.admissions = threading.BoundedSemaphore(limit)
         self.release_date = self.release_date or self.checkpoint.release_date()
         self.prefix_cache = PrefixCache(PREFIX_CACHE_SIZE, int(PREFIX_MIN_TOKENS) if PREFIX_MIN_TOKENS else self.model.prefix_min_tokens)
         self.queue, self.stopping = queue.Queue(), threading.Event()
         self.queue_lock = threading.Lock()
-        self.admissions = threading.BoundedSemaphore(int(os.environ.get("KEV_MAX_PENDING_ADMISSIONS", str(MAX_BATCH))))
         # the model thread gives up the GIL at every CUDA sync and waits to get it back while the event loop parses and
         # answers requests; at Python's default 5 ms switch interval those waits stretched a batch's model time ~2x.
         # Process-wide, so close() puts it back.
@@ -227,6 +229,7 @@ class Server:
 
     async def answer_async(self, req):
         """Bound both waiting and running encodes. Only the event loop can send their results to the model."""
+        if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
         if not self.admissions.acquire(blocking=False):
             raise HTTPException(503, "too many requests waiting for admission")
         try:

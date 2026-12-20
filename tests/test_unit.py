@@ -532,6 +532,15 @@ def request(words, instructions="which team"):
             "questions": {"team": {"type": "choice", "instructions": instructions, "criteria": {"billing": None, "shipping": None, "refund": None}}}}
 
 
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_serve_invalid_admission_limit(tiny_model, monkeypatch, limit):
+    from kev import serve
+    tok, model = tiny_model
+    monkeypatch.setenv("KEV_MAX_PENDING_ADMISSIONS", limit)
+    with pytest.raises(ValueError, match="KEV_MAX_PENDING_ADMISSIONS"):
+        serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu").close()
+
+
 @pytest.fixture
 def admission_server(tiny_model, monkeypatch):
     from kev import serve
@@ -569,6 +578,8 @@ def test_serve_pending_admission(admission_server, monkeypatch, action):
             if task.done(): await task
             if action == "shutdown":
                 s.close()
+                with pytest.raises(serve.HTTPException) as stopped: await s.answer_async(req)
+                assert stopped.value.status_code == 503 and stopped.value.detail == "the server is stopping"
             elif action in ("cancel", "overload"):
                 if action == "cancel":
                     task.cancel()
@@ -587,6 +598,20 @@ def test_serve_pending_admission(admission_server, monkeypatch, action):
     asyncio.run(exercise())  # waits for any encode still running after cancellation
     assert s.batched_requests == (0 if action in ("cancel", "shutdown") else 1)
     assert s.queue.empty()
+    if action == "cancel":
+        monkeypatch.setattr(serve, "admit", admit)
+        assert asyncio.run(s.answer_async(SystemOneRequest(**request(1))))["answers"]
+        assert s.batched_requests == 1
+
+
+def test_serve_stopped_skips_preparation(admission_server, monkeypatch):
+    import asyncio
+    from kev import serve
+    admission_server.close()
+    monkeypatch.setattr(serve, "prepare", lambda req: pytest.fail("prepared a request after shutdown"))
+    with pytest.raises(serve.HTTPException) as stopped:
+        asyncio.run(admission_server.answer_async(SystemOneRequest(**request(1))))
+    assert stopped.value.status_code == 503
 
 
 def test_serve_cancel_queued_request(admission_server, monkeypatch):
