@@ -34,6 +34,9 @@ generate data, train, show you the numbers, deploy, and clean up. The rest of th
    Prints baseline vs fine-tuned, raw vs calibrated; writes `runs/x-v1/result.json` and `errors.jsonl`.
 6. **Deploy**: `KEV_SERVE_SECRET=kev-serve-key KEV_SERVE_RUN=x-v1 modal deploy scripts/kev_modal.py`, then point your
    TypeSafe client's `base_url` at the printed URL (`references/deploy.md`).
+   At deploy time, `KEV_MAX_PENDING_ADMISSIONS` overrides the cap on queued and running async request preparation
+   (positive integer, default 64 per server), and `KEV_MAX_BODY_BYTES` overrides the HTTP body cap (default 4 MiB;
+   `0` disables it).
 7. **Tear down**: `modal run scripts/kev_modal.py::teardown --everything --yes`.
 
 Iterate between 3 and 5: read `errors.jsonl`, tighten the labelling rules in the spec, add records, retrain as `x-v2`,

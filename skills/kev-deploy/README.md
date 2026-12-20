@@ -16,6 +16,10 @@ The deploy prints `https://<your-workspace>--kev-api.modal.run`. Keep the key: r
 client = TypeSafeClient(api_key=KEV_API_KEY, base_url="https://<your-workspace>--kev-api.modal.run", model="kev-latest")
 ```
 
+At deploy time, `KEV_MAX_PENDING_ADMISSIONS` overrides the cap on queued and running async request preparation
+(positive integer, default 64 per server), and `KEV_MAX_BODY_BYTES` overrides the HTTP body cap (default 4 MiB;
+`0` disables it).
+
 | Model | Set | GPU ($/h while up) | Warm model time, 6 questions (new / repeated state) | First request after idle |
 | --- | --- | --- | --- | --- |
 | Kev-0.8B | `KEV_MODEL=jaredpalmer/kev-0.8b` | L4 (0.80) | 23 / 16 ms | ~40 s |
