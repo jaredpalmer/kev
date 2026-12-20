@@ -532,6 +532,129 @@ def request(words, instructions="which team"):
             "questions": {"team": {"type": "choice", "instructions": instructions, "criteria": {"billing": None, "shipping": None, "refund": None}}}}
 
 
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_serve_invalid_admission_limit(tiny_model, monkeypatch, limit):
+    from kev import serve
+    tok, model = tiny_model
+    monkeypatch.setenv("KEV_MAX_PENDING_ADMISSIONS", limit)
+    with pytest.raises(ValueError, match="KEV_MAX_PENDING_ADMISSIONS"):
+        serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu").close()
+
+
+@pytest.fixture
+def admission_server(tiny_model, monkeypatch):
+    from kev import serve
+    tok, model = tiny_model
+    monkeypatch.setenv("KEV_MAX_PENDING_ADMISSIONS", "1")
+    monkeypatch.setattr(serve, "API_KEY", "")
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    monkeypatch.setattr(serve, "server", lambda: s)
+    yield s
+    s.close()
+
+
+@pytest.mark.parametrize("action", ["progress", "cancel", "shutdown", "overload"])
+def test_serve_pending_admission(admission_server, monkeypatch, action):
+    """Stop the first encode. The loop can still run, cancel, close or turn away another request."""
+    import asyncio, threading
+    import httpx
+    from kev import serve
+    s, admit = admission_server, serve.admit
+    release = threading.Event()
+
+    async def exercise():
+        loop, entered = asyncio.get_running_loop(), asyncio.Event()
+
+        def paused(*args, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5): raise AssertionError("event loop did not advance during admission")
+            return admit(*args, **kwargs)
+
+        monkeypatch.setattr(serve, "admit", paused)
+        req = SystemOneRequest(**request(2))
+        task = asyncio.create_task(s.answer_async(req))
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            if task.done(): await task
+            if action == "shutdown":
+                s.close()
+                with pytest.raises(serve.HTTPException) as stopped: await s.answer_async(req)
+                assert stopped.value.status_code == 503 and stopped.value.detail == "the server is stopping"
+            elif action in ("cancel", "overload"):
+                if action == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError): await task
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serve.app), base_url="http://test") as client:
+                    r = await asyncio.wait_for(client.post("/v1/systemone", json=request(1)), 2)
+                    assert r.status_code == 503 and r.json()["detail"]
+        finally:
+            release.set()
+        if action == "shutdown":
+            with pytest.raises(serve.HTTPException) as stopped: await asyncio.wait_for(task, 5)
+            assert stopped.value.status_code == 503
+        elif action != "cancel":
+            assert (await asyncio.wait_for(task, 10))["answers"]
+
+    asyncio.run(exercise())  # waits for any encode still running after cancellation
+    assert s.batched_requests == (0 if action in ("cancel", "shutdown") else 1)
+    assert s.queue.empty()
+    if action == "cancel":
+        monkeypatch.setattr(serve, "admit", admit)
+        assert asyncio.run(s.answer_async(SystemOneRequest(**request(1))))["answers"]
+        assert s.batched_requests == 1
+
+
+def test_serve_stopped_skips_preparation(admission_server, monkeypatch):
+    import asyncio
+    from kev import serve
+    admission_server.close()
+    monkeypatch.setattr(serve, "prepare", lambda req: pytest.fail("prepared a request after shutdown"))
+    with pytest.raises(serve.HTTPException) as stopped:
+        asyncio.run(admission_server.answer_async(SystemOneRequest(**request(1))))
+    assert stopped.value.status_code == 503
+
+
+def test_serve_cancel_queued_request(admission_server, monkeypatch):
+    """Cancel the second request while the first owns the model. A third request still gets an answer."""
+    import asyncio, threading
+    s = admission_server
+    run, put = s.model.probs_batch, s.queue.put
+    release = threading.Event()
+
+    async def exercise():
+        loop, busy, queued = asyncio.get_running_loop(), asyncio.Event(), asyncio.Event()
+
+        def paused(*args):
+            loop.call_soon_threadsafe(busy.set)
+            assert release.wait(10)
+            return run(*args)
+
+        def enqueue(item):
+            put(item)
+            loop.call_soon_threadsafe(queued.set)
+
+        monkeypatch.setattr(s.model, "probs_batch", paused)
+        req = SystemOneRequest(**request(2))
+        first = asyncio.create_task(s.answer_async(req))
+        try:
+            await asyncio.wait_for(busy.wait(), 5)
+            monkeypatch.setattr(s.queue, "put", enqueue)
+            second = asyncio.create_task(s.answer_async(req))
+            await asyncio.wait_for(queued.wait(), 5)
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError): await second
+            queued.clear()
+            third = asyncio.create_task(s.answer_async(req))
+            await asyncio.wait_for(queued.wait(), 5)
+        finally:
+            release.set()
+        await asyncio.wait_for(first, 10)
+        assert (await asyncio.wait_for(third, 10))["answers"]
+
+    asyncio.run(exercise())
+    assert s.batched_requests == 2
+
+
 def test_serve_refuses_an_over_length_state(tiny_serve):
     """The default: a state one token over the limit is a 422 that says how long it is, the limit, and how to fix it
     (the TypeSafe SDKs raise it as TypeSafeUnprocessableEntityError with this text: tests/test_api.py)."""

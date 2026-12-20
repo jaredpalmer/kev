@@ -111,9 +111,13 @@ class Server:
     truncate_states: bool = field(default_factory=lambda: TRUNCATE_STATES)   # KEV_TRUNCATE_STATES; off: an over-length state is refused (kev.model.admit)
 
     def __post_init__(self):
+        limit = int(os.environ.get("KEV_MAX_PENDING_ADMISSIONS", str(MAX_BATCH)))
+        if limit < 1: raise ValueError("KEV_MAX_PENDING_ADMISSIONS must be at least 1")
+        self.admissions = threading.BoundedSemaphore(limit)
         self.release_date = self.release_date or self.checkpoint.release_date()
         self.prefix_cache = PrefixCache(PREFIX_CACHE_SIZE, int(PREFIX_MIN_TOKENS) if PREFIX_MIN_TOKENS else self.model.prefix_min_tokens)
         self.queue, self.stopping = queue.Queue(), threading.Event()
+        self.queue_lock = threading.Lock()
         # the model thread gives up the GIL at every CUDA sync and waits to get it back while the event loop parses and
         # answers requests; at Python's default 5 ms switch interval those waits stretched a batch's model time ~2x.
         # Process-wide, so close() puts it back.
@@ -125,10 +129,14 @@ class Server:
 
     def close(self):
         """Stop the model thread after its current batch; requests still queued fail, and so do later ones (submit)."""
-        if self.stopping.is_set(): return
-        self.stopping.set(); self.thread.join()
+        with self.queue_lock:
+            if self.stopping.is_set(): return
+            self.stopping.set()
+        self.thread.join()
         while not self.queue.empty():
-            self.queue.get_nowait()[1].set_exception(RuntimeError("the server stopped")); self.queue.task_done()
+            _, done = self.queue.get_nowait()
+            if done.set_running_or_notify_cancel(): done.set_exception(HTTPException(503, "the server is stopping"))
+            self.queue.task_done()
         sys.setswitchinterval(self.switch_interval)
 
     def submit(self, rec):
@@ -137,14 +145,22 @@ class Server:
         model time of the batch the request ran in (not its wait in the queue). A record kev.model.admit refuses (a state
         over SERVE_MAX_STATE tokens unless truncate_states, a question row over SERVE_MAX_BRANCH) is a 422 here, before
         it reaches the model."""
+        return self._enqueue(self._encode(rec))
+
+    def _encode(self, rec):
         if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
-        try: enc = admit(self.model, self.tok, rec, truncate=self.truncate_states)
+        try: return admit(self.model, self.tok, rec, truncate=self.truncate_states)
         except ValueError as e:   # ContextOverflow, or a record the encoder cannot take
             state = isinstance(e, ContextOverflow) and e.max_state is not None
             raise HTTPException(422, str(e) + (f"; or start the server with KEV_TRUNCATE_STATES=1 to read only its first {e.max_state:,} tokens (responses then say truncated: true)" if state else ""))
-        done = Future()
-        self.queue.put((enc, done))
-        return done
+
+    def _enqueue(self, enc):
+        # An encode can outlive close(). Never put a future on a queue whose consumer has stopped.
+        with self.queue_lock:
+            if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
+            done = Future()
+            self.queue.put((enc, done))
+            return done
 
     def probs(self, rec):
         return self.submit(rec).result()
@@ -160,12 +176,15 @@ class Server:
             while len(batch) < MAX_BATCH:
                 try: batch.append(self.queue.get_nowait())
                 except queue.Empty: break
+            active = [(enc, done) for enc, done in batch if done.set_running_or_notify_cancel()]
+            for _ in range(len(batch) - len(active)): self.queue.task_done()
+            if not active: continue
             try:
-                with self.lock: results = self._run([enc for enc, _ in batch])
+                with self.lock: results = self._run([enc for enc, _ in active])
             except Exception as e:   # every request of the batch gets the error; the thread lives on
                 traceback.clear_frames(e.__traceback__)   # the batch's futures keep the exception, and its frames held the failed pass's tensors (142 MiB, a 3,578-token state on Kev-0.8B); the traceback keeps its lines
-                results = [e] * len(batch)
-            for (_, done), result in zip(batch, results):
+                results = [e] * len(active)
+            for (_, done), result in zip(active, results):
                 (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
                 self.queue.task_done()
             if graphs is not None and graphs.capture_due(idle=False):
@@ -204,11 +223,31 @@ class Server:
         rec, meta = to_record(prepare(req))
         return self._body(req, meta, *self.probs(rec))
 
-    async def answer_async(self, req):
-        """answer() for the event loop: a request waiting on the model thread holds no worker thread, so a container takes
-        as many concurrent requests as its batches can absorb (FastAPI runs sync endpoints on a 40-thread pool)."""
+    def _prepare(self, req):
         rec, meta = to_record(prepare(req))
-        return self._body(req, meta, *await asyncio.wrap_future(self.submit(rec)))
+        return self._encode(rec), meta
+
+    async def answer_async(self, req):
+        """Bound both waiting and running encodes. Only the event loop can send their results to the model."""
+        if self.stopping.is_set(): raise HTTPException(503, "the server is stopping")
+        if not self.admissions.acquire(blocking=False):
+            raise HTTPException(503, "too many requests waiting for admission")
+        try:
+            work = asyncio.get_running_loop().run_in_executor(None, self._prepare, req)
+        except BaseException:
+            self.admissions.release()
+            raise
+
+        def finished(f):
+            self.admissions.release()
+            if not f.cancelled(): f.exception()  # observe failures even if the client task has gone away
+
+        # Cancelling the waiter cannot stop a running tokenizer. Keep its slot until the worker actually finishes.
+        work.add_done_callback(finished)
+        enc, meta = await asyncio.shield(work)
+        done = self._enqueue(enc)
+        try: return self._body(req, meta, *await asyncio.wrap_future(done))
+        finally: done.cancel()  # succeeds only before the model thread claims this request
 
     def _body(self, req, meta, ps, m):
         """The TypeSafe body. A server that may truncate (truncate_states) also says, on every response, whether it did:
