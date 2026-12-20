@@ -14,7 +14,9 @@ kev.benchmark / kev.serve code the released checkpoints were built and measured 
 volume `kev-finetune-runs` under /runs/<name> (names are immutable: a new attempt needs a new name); base weights are
 cached on `kev-hf-cache`. Environment (read at launch time): KEV_GPU (training GPU, default H100), KEV_SERVE_GPU (default L4;
 L40S for the 4B under load, H100 or L40S for the 9B), KEV_SERVE_RUN (run name on the volume or a Hub id), KEV_SERVE_SECRET (Modal secret holding
-KEV_API_KEY for bearer auth, read by kev.serve itself), KEV_HF_SECRET (Modal secret holding HF_TOKEN, needed by publish), KEV_APP_NAME, KEV_REF.
+KEV_API_KEY for bearer auth, read by kev.serve itself), KEV_HF_SECRET (Modal secret holding HF_TOKEN, needed by publish),
+KEV_APP_NAME, KEV_REF, KEV_MAX_PENDING_ADMISSIONS (positive limit on queued or running async request preparation,
+default 64), and KEV_MAX_BODY_BYTES (HTTP request body limit, default 4 MiB; 0 disables it).
 """
 import json
 import os
@@ -31,6 +33,7 @@ import modal
 # fails the container ("Function has N dependencies but got M") or serves the wrong model.
 SETTINGS = {"KEV_APP_NAME": "kev-finetune", "KEV_REF": "7d9d34fa84e0bcd11965e2e9276e83113ada43da", "KEV_SERVE_RUN": "jaredpalmer/kev-4b", "KEV_HF_SECRET": "", "KEV_SERVE_SECRET": ""}
 SETTINGS = {k: os.environ.get(k, v) for k, v in SETTINGS.items()}
+SETTINGS.update({k: os.environ[k] for k in ("KEV_MAX_PENDING_ADMISSIONS", "KEV_MAX_BODY_BYTES") if k in os.environ})
 APP_NAME, KEV_REF, SERVE_RUN = SETTINGS["KEV_APP_NAME"], SETTINGS["KEV_REF"], SETTINGS["KEV_SERVE_RUN"]
 KEV_REPO = "https://github.com/jaredpalmer/kev.git"
 KEV_ROOT = "/kev"
