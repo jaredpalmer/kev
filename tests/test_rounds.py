@@ -866,6 +866,57 @@ def test_panel_exclusions_leave_both_sides_alike(tmp_path):
     assert rounds.readout({**spec, "rule": {**spec["rule"], "panels": {"main": {k: v for k, v in spec["rule"]["panels"]["main"].items() if k not in rounds.EXCLUDE_KEYS}}}}, tmp_path)["arms"]["x-wise"]["panels"]["main"]["n"] == 120
 
 
+def test_versus_uses_the_same_scored_cohort_and_drop_ids_as_the_panel(tmp_path):
+    """A panel's `versus` reference drops unknowable rows and `drop_ids` alongside `panel_filter`, matching `Side.panel` and
+    `paired_bootstrap`, so `candidate - delta` equals `reference` and duplicated dropped ids do not abort the comparison."""
+    spec = _excluding_round(tmp_path)
+    unk = _rows(tmp_path, "runs/unk", [f"u/{i}" for i in range(20)], 14, source="unknowable")
+    for r in unk: r.update(p=[0.0, 0.0, 1.0], label=0)   # all wrong if scored: drags an unfiltered reference down
+    ref = _rows(tmp_path, "runs/ref-main", [f"m/{i}" for i in range(80)], 15)
+    for i, r in enumerate(ref): r.update(source="abcd"[i % 4], task="abcd"[i % 4] + ("2" if i % 8 == 7 else "1" if i % 4 == 3 else ""))
+    write_json(tmp_path / "runs/ref-main/rows.json", ref + unk)
+    for d in ("runs/p-main", "runs/r99-x-trained-main", "runs/r99-x-wise-main"):
+        write_json(tmp_path / d / "rows.json", read_json(tmp_path / d / "rows.json") + unk)
+    spec["rule"]["panels"]["main"].update(reads=["main"], metrics=["acc", "brier"], versus={"ref": "runs/ref-main"})
+    spec["rule"]["criteria"] = {"acc": {"left": "main.acc.lower", "op": ">", "right": -1}}   # temperature-free: no Brier criterion on a pooled read
+
+    main = rounds.readout(spec, tmp_path)["arms"]["x-wise"]["panels"]["main"]
+    for m in ("acc", "brier"):
+        assert main[m]["candidate"] - main["versus"]["ref"][m]["delta"] == pytest.approx(main["versus"]["ref"][m]["reference"])
+
+    spec["drop_ids"] = ["m/9"]   # a single dropped id in source b: dropped on both sides and on versus, so pairing still holds
+    single = rounds.readout(spec, tmp_path)["arms"]["x-wise"]["panels"]["main"]
+    assert single["n"] == main["n"] - 1
+
+    for d in ("runs/p-main", "runs/r99-x-trained-main", "runs/r99-x-wise-main", "runs/ref-main"):
+        rows = read_json(tmp_path / d / "rows.json")
+        dup = next(r for r in rows if r["id"] == "m/5")   # source b, kept by panel_filter unless listed in drop_ids
+        write_json(tmp_path / d / "rows.json", rows + [dict(dup)])
+    spec["drop_ids"] = ["m/5", "m/9"]   # one duplicated id and one single id, both in source b
+    dropped = rounds.readout(spec, tmp_path)["arms"]["x-wise"]["panels"]["main"]
+    assert dropped["n"] == main["n"] - 2
+    for m in ("acc", "brier"):
+        assert dropped[m]["candidate"] - dropped["versus"]["ref"][m]["delta"] == pytest.approx(dropped["versus"]["ref"][m]["reference"])
+
+
+def test_round_29_devtest_versus_drops_duplicated_devtools_ids():
+    """Round 29's `confirm.tests` `devtest` panel compares against committed `runs/r27c-9b-cand-devtest`, which carries both
+    copies of `codereviewer/cls-test/19245` listed in `drop_ids`."""
+    r29 = rounds.load(ROOT / "experiments/rounds/r29.json")
+    r27_devtest = read_json(ROOT / "runs/r27-verdict/9b-tests.json")["panels"]["devtest"]
+    panel_spec = r29["confirm"]["tests"]["panels"]["devtest"]
+    cand = rounds.Side(None, {"devtest": "runs/r27c-9b-cand-devtest"}, ROOT, r29["drop_ids"],
+                       pool=rounds.Pool(["runs/r27-9b-r18a-r3cal", "runs/r18-9b-joint-lr2e5-v9"],
+                                        {"runs/r18-9b-joint-lr2e5-v9": ["mmlu_pro"], "runs/r27-9b-r18a-r3cal": r29["temperature"]["sources"]["r3cal"]},
+                                        ["runs/r18-9b/00-trial-0/transfer"]))
+    parent = rounds.Side("runs/night2-9b-du/00-trial-0", {"devtest": "runs/r27c-9b-parent-devtest"}, ROOT, r29["drop_ids"])
+    report = rounds.compare(cand, parent, {"panels": {"devtest": panel_spec}, "criteria": {}})
+    devtest = report["panels"]["devtest"]
+    assert devtest["n"] == r27_devtest["n"] == 771 and devtest["excluded"] == r27_devtest["excluded"] == 300
+    assert devtest["versus"]["kev-9b-v2"]["acc"]["reference"] == r27_devtest["acc"]["candidate"]
+    assert devtest["versus"]["kev-9b-v2"]["acc"]["delta"] == 0.0
+
+
 def test_an_exclude_file_is_checked_against_its_hash_and_may_be_absent(tmp_path):
     """A private exclusion list is registered by its sha256: a changed file is refused; an absent one (no access) leaves the
     arm incomplete and is listed like absent rows, never silently ignored."""
