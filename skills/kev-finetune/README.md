@@ -17,6 +17,9 @@ generate data, train, show you the numbers, deploy, and clean up. The rest of th
 - Python 3.10+ and [uv](https://docs.astral.sh/uv/); `uvx modal setup` once for a [Modal](https://modal.com) account
   (training costs about $1 per Kev-4B run on an H100; serving on an L4 scales to zero).
 - Optional: an OpenAI-compatible API key to generate training data (~$0.25 per 1000 records with gpt-4.1-mini).
+- Prefer [Hugging Face Jobs](https://huggingface.co/docs/hub/jobs-overview)? See
+  [a community launcher that fine-tunes on HF Jobs and compares against the released model](https://github.com/davanstrien/uv-scripts/blob/3a37048927d8ee27a632bfc2da3c0b723456cdb6/classification/train-kev.py)
+  instead of Modal. Note that the script pins the `kev-1.0` tag, which is behind `main`.
 
 ## The recipe
 
