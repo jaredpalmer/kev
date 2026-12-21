@@ -862,7 +862,7 @@ def compare(candidate, parent, rule, lengths=None):
             panel.update(_by_length(spec, c, p, lengths))
         for ref, d in spec.get("versus", {}).items():
             keep = panel_filter(spec, candidate.root)
-            rows = [r for r in read_json(candidate.root / d / "rows.json") if r["variant"] == "clean" and keep(r)]   # a reference as it served itself
+            rows = [r for r in scored_rows(read_json(candidate.root / d / "rows.json")) if r["id"] not in candidate.drop and keep(r)]   # a reference as it served itself
             panel.setdefault("versus", {})[ref] = {m: {"reference": metrics(rows)[m], **paired(c, rows, m)} for m in spec.get("metrics", ())}
         out["panels"][name] = panel
     if rule.get("unknowable"):
