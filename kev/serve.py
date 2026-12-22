@@ -118,6 +118,8 @@ class Server:
         self.prefix_cache = PrefixCache(PREFIX_CACHE_SIZE, int(PREFIX_MIN_TOKENS) if PREFIX_MIN_TOKENS else self.model.prefix_min_tokens)
         self.queue, self.stopping = queue.Queue(), threading.Event()
         self.queue_lock = threading.Lock()
+        self._closed = False
+        self._atexit_cb = self._on_atexit
         # the model thread gives up the GIL at every CUDA sync and waits to get it back while the event loop parses and
         # answers requests; at Python's default 5 ms switch interval those waits stretched a batch's model time ~2x.
         # Process-wide, so close() puts it back.
@@ -125,16 +127,23 @@ class Server:
         sys.setswitchinterval(0.0005)
         self.thread = threading.Thread(target=self._work, name="kev-model", daemon=True)
         self.thread.start()
-        atexit.register(self.close)   # a daemon thread killed inside a CUDA call at interpreter exit aborts the process
+        atexit.register(self._atexit_cb)   # a daemon thread killed inside a CUDA call at interpreter exit aborts the process
 
-    def close(self):
-        """Stop the model thread after its current batch; requests still queued fail, and so do later ones (submit)."""
+    def _on_atexit(self):
+        self.close(_atexit=True)
+
+    def close(self, *, _atexit=False):
+        """Stop the model thread after its current batch or an already-started CUDA graph capture; requests still queued fail, and so do later ones (submit)."""
         with self.queue_lock:
-            first = not self.stopping.is_set()
             self.stopping.set()
-        self.thread.join()
+            first = not self._closed
+            self._closed = True
+        if threading.current_thread() is not self.thread:
+            self.thread.join()
+            self._drain_unclaimed([])
         if first:
-            atexit.unregister(self.close)
+            if not _atexit:
+                atexit.unregister(self._atexit_cb)
             sys.setswitchinterval(self.switch_interval)
 
     def submit(self, rec):
@@ -167,43 +176,52 @@ class Server:
         if graphs is None or self.stopping.is_set() or not graphs.capture_due(idle=idle):
             return
         with self.lock:
-            if not self.stopping.is_set():
-                graphs.capture_pending(limit=1)
-
-    def _work(self):
-        graphs = getattr(self.model, "graphs", None)
-        unclaimed = []
-        while not self.stopping.is_set():
-            try: batch = [self.queue.get(timeout=0.05)]
-            except queue.Empty:
-                self._capture_if_due(graphs, idle=True)
-                continue
-            while len(batch) < MAX_BATCH:
-                try: batch.append(self.queue.get_nowait())
-                except queue.Empty: break
             with self.queue_lock:
                 if self.stopping.is_set():
-                    unclaimed = batch
-                    break
-                active = [(enc, done) for enc, done in batch if done.set_running_or_notify_cancel()]
-            for _ in range(len(batch) - len(active)): self.queue.task_done()
-            if not active: continue
-            try:
-                with self.lock: results = self._run([enc for enc, _ in active])
-            except Exception as e:   # every request of the batch gets the error; the thread lives on
-                traceback.clear_frames(e.__traceback__)   # the batch's futures keep the exception, and its frames held the failed pass's tensors (142 MiB, a 3,578-token state on Kev-0.8B); the traceback keeps its lines
-                results = [e] * len(active)
-            for (_, done), result in zip(active, results):
-                (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
-                self.queue.task_done()
-            self._capture_if_due(graphs, idle=False)
-        with self.queue_lock: pass   # finish any in-flight _enqueue() before draining
+                    return
+            graphs.capture_pending(limit=1)
+
+    def _drain_unclaimed(self, unclaimed):
         while True:
             try: unclaimed.append(self.queue.get_nowait())
             except queue.Empty: break
         for _, done in unclaimed:
             if done.set_running_or_notify_cancel(): done.set_exception(HTTPException(503, "the server is stopping"))
             self.queue.task_done()
+
+    def _work(self):
+        graphs = getattr(self.model, "graphs", None)
+        unclaimed = []
+        try:
+            while not self.stopping.is_set():
+                try: batch = [self.queue.get(timeout=0.05)]
+                except queue.Empty:
+                    self._capture_if_due(graphs, idle=True)
+                    continue
+                while len(batch) < MAX_BATCH:
+                    try: batch.append(self.queue.get_nowait())
+                    except queue.Empty: break
+                unclaimed = batch
+                with self.queue_lock:
+                    if self.stopping.is_set():
+                        break
+                    active = [(enc, done) for enc, done in batch if done.set_running_or_notify_cancel()]
+                    unclaimed = []
+                for _ in range(len(batch) - len(active)): self.queue.task_done()
+                if not active: continue
+                try:
+                    with self.lock: results = self._run([enc for enc, _ in active])
+                except Exception as e:   # every request of the batch gets the error; the thread lives on
+                    traceback.clear_frames(e.__traceback__)   # the batch's futures keep the exception, and its frames held the failed pass's tensors (142 MiB, a 3,578-token state on Kev-0.8B); the traceback keeps its lines
+                    results = [e] * len(active)
+                for (_, done), result in zip(active, results):
+                    (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
+                    self.queue.task_done()
+                self._capture_if_due(graphs, idle=False)
+        finally:
+            with self.queue_lock:
+                self.stopping.set()   # finish any in-flight _enqueue() and close admission even if _work() raised
+            self._drain_unclaimed(unclaimed)
 
     def _run(self, encs):
         """One batch through model.probs_batch, with the prefix cache. -> per request (probs, stats). A pass out of device
