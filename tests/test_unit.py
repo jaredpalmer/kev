@@ -805,6 +805,131 @@ def test_serve_shutdown_skips_graph_capture(tiny_model, monkeypatch, when):
         s.close()
 
 
+@pytest.mark.parametrize("case", ["idle_due", "after_batch_due", "idle_lock", "after_batch_lock"])
+def test_serve_shutdown_skips_graph_capture_racing_due_and_lock(tiny_model, monkeypatch, case):
+    """close() arriving during capture_due() or while waiting for self.lock still skips capture_pending()."""
+    import threading, time
+    from kev import serve
+    tok, model = tiny_model
+    due, entered_due, release_due, captured = threading.Event(), threading.Event(), threading.Event(), []
+    after_batch = case.startswith("after_batch")
+    wait_lock = case.endswith("_lock")
+
+    def capture_due(idle):
+        if not due.is_set() or idle == after_batch:
+            return False
+        entered_due.set()
+        if not wait_lock:
+            assert release_due.wait(5)
+        return True
+
+    graphs = SimpleNamespace(admits=lambda *a, **kw: False, capture_due=capture_due, capture_pending=lambda limit=1: captured.append(limit))
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        if wait_lock:
+            lock_held, release_lock = threading.Event(), threading.Event()
+            def hold_lock():
+                with s.lock:
+                    lock_held.set()
+                    assert release_lock.wait(5)
+            if after_batch:
+                fut = s.submit(rec)
+                assert fut.result(timeout=5)
+                # Run a second request where we acquire s.lock right after probs_batch answers, before capture_due returns.
+                orig_due = graphs.capture_due
+                def lock_then_due(idle):
+                    if not due.is_set() or idle:
+                        return False
+                    entered_due.set()
+                    assert lock_held.wait(5)
+                    return True
+                graphs.capture_due = lock_then_due
+                due.set()
+                fut2 = s.submit(rec)
+                assert entered_due.wait(5)
+                holder = threading.Thread(target=hold_lock)
+                holder.start()
+                assert lock_held.wait(5)
+                time.sleep(0.02)
+                closer = threading.Thread(target=s.close)
+                closer.start()
+                assert s.stopping.wait(5)
+                release_lock.set()
+                holder.join(5); closer.join(5)
+                assert not holder.is_alive() and not closer.is_alive()
+                assert fut2.result(timeout=5)
+                graphs.capture_due = orig_due
+            else:
+                holder = threading.Thread(target=hold_lock)
+                holder.start()
+                assert lock_held.wait(5)
+                due.set()
+                assert entered_due.wait(5)
+                time.sleep(0.02)
+                closer = threading.Thread(target=s.close)
+                closer.start()
+                assert s.stopping.wait(5)
+                release_lock.set()
+                holder.join(5); closer.join(5)
+                assert not holder.is_alive() and not closer.is_alive()
+        else:
+            due.set()
+            fut = s.submit(rec) if after_batch else None
+            assert entered_due.wait(5)
+            closer = threading.Thread(target=s.close)
+            closer.start()
+            try:
+                assert s.stopping.wait(5)
+            finally:
+                release_due.set()
+            closer.join(5)
+            assert not closer.is_alive()
+            if fut is not None:
+                assert fut.result(timeout=5)
+        assert captured == []
+    finally:
+        due.clear()
+        release_due.set()
+        s.close()
+
+
+def test_serve_shutdown_during_active_capture_still_rejects_enqueue_immediately(tiny_model, monkeypatch):
+    """close() called while a capture is already running must set stopping without blocking _enqueue() behind the capture."""
+    import threading
+    from fastapi import HTTPException
+    from kev import serve
+    tok, model = tiny_model
+    due, in_capture, release_capture = threading.Event(), threading.Event(), threading.Event()
+    def slow_capture(limit=1):
+        in_capture.set()
+        assert release_capture.wait(5)
+    graphs = SimpleNamespace(admits=lambda *a, **kw: False, capture_due=lambda idle: due.is_set() and idle, capture_pending=slow_capture)
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        enc = s._encode(rec)
+        due.set()
+        assert in_capture.wait(5)
+        closer = threading.Thread(target=s.close)
+        closer.start()
+        try:
+            assert s.stopping.wait(2), "close() delayed stopping.set() behind an active capture"
+            with pytest.raises(HTTPException) as exc:
+                s._enqueue(enc)
+            assert exc.value.status_code == 503
+        finally:
+            release_capture.set()
+        closer.join(5)
+        assert not closer.is_alive()
+    finally:
+        due.clear()
+        release_capture.set()
+        s.close()
+
+
 def test_serve_refuses_an_over_length_state(tiny_serve):
     """The default: a state one token over the limit is a 422 that says how long it is, the limit, and how to fix it
     (the TypeSafe SDKs raise it as TypeSafeUnprocessableEntityError with this text: tests/test_api.py)."""

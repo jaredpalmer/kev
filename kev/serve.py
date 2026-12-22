@@ -163,14 +163,20 @@ class Server:
     def probs(self, rec):
         return self.submit(rec).result()
 
+    def _capture_if_due(self, graphs, *, idle):
+        if graphs is None or self.stopping.is_set() or not graphs.capture_due(idle=idle):
+            return
+        with self.lock:
+            if not self.stopping.is_set():
+                graphs.capture_pending(limit=1)
+
     def _work(self):
         graphs = getattr(self.model, "graphs", None)
         unclaimed = []
         while not self.stopping.is_set():
             try: batch = [self.queue.get(timeout=0.05)]
             except queue.Empty:
-                if graphs is not None and not self.stopping.is_set() and graphs.capture_due(idle=True):
-                    with self.lock: graphs.capture_pending(limit=1)
+                self._capture_if_due(graphs, idle=True)
                 continue
             while len(batch) < MAX_BATCH:
                 try: batch.append(self.queue.get_nowait())
@@ -190,8 +196,7 @@ class Server:
             for (_, done), result in zip(active, results):
                 (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
                 self.queue.task_done()
-            if graphs is not None and not self.stopping.is_set() and graphs.capture_due(idle=False):
-                with self.lock: graphs.capture_pending(limit=1)
+            self._capture_if_due(graphs, idle=False)
         with self.queue_lock: pass   # finish any in-flight _enqueue() before draining
         while True:
             try: unclaimed.append(self.queue.get_nowait())
