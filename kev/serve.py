@@ -130,14 +130,12 @@ class Server:
     def close(self):
         """Stop the model thread after its current batch; requests still queued fail, and so do later ones (submit)."""
         with self.queue_lock:
-            if self.stopping.is_set(): return
+            first = not self.stopping.is_set()
             self.stopping.set()
         self.thread.join()
-        while not self.queue.empty():
-            _, done = self.queue.get_nowait()
-            if done.set_running_or_notify_cancel(): done.set_exception(HTTPException(503, "the server is stopping"))
-            self.queue.task_done()
-        sys.setswitchinterval(self.switch_interval)
+        if first:
+            atexit.unregister(self.close)
+            sys.setswitchinterval(self.switch_interval)
 
     def submit(self, rec):
         """Queue one record for the model thread. -> a Future of (probabilities, stats). The state prefix (tokens up to the
@@ -167,16 +165,21 @@ class Server:
 
     def _work(self):
         graphs = getattr(self.model, "graphs", None)
+        unclaimed = []
         while not self.stopping.is_set():
             try: batch = [self.queue.get(timeout=0.05)]
             except queue.Empty:
-                if graphs is not None and graphs.capture_due(idle=True):
+                if graphs is not None and not self.stopping.is_set() and graphs.capture_due(idle=True):
                     with self.lock: graphs.capture_pending(limit=1)
                 continue
             while len(batch) < MAX_BATCH:
                 try: batch.append(self.queue.get_nowait())
                 except queue.Empty: break
-            active = [(enc, done) for enc, done in batch if done.set_running_or_notify_cancel()]
+            with self.queue_lock:
+                if self.stopping.is_set():
+                    unclaimed = batch
+                    break
+                active = [(enc, done) for enc, done in batch if done.set_running_or_notify_cancel()]
             for _ in range(len(batch) - len(active)): self.queue.task_done()
             if not active: continue
             try:
@@ -187,8 +190,15 @@ class Server:
             for (_, done), result in zip(active, results):
                 (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
                 self.queue.task_done()
-            if graphs is not None and graphs.capture_due(idle=False):
+            if graphs is not None and not self.stopping.is_set() and graphs.capture_due(idle=False):
                 with self.lock: graphs.capture_pending(limit=1)
+        with self.queue_lock: pass   # finish any in-flight _enqueue() before draining
+        while True:
+            try: unclaimed.append(self.queue.get_nowait())
+            except queue.Empty: break
+        for _, done in unclaimed:
+            if done.set_running_or_notify_cancel(): done.set_exception(HTTPException(503, "the server is stopping"))
+            self.queue.task_done()
 
     def _run(self, encs):
         """One batch through model.probs_batch, with the prefix cache. -> per request (probs, stats). A pass out of device
@@ -215,7 +225,7 @@ class Server:
         """Block until every submitted request is answered and no CUDA graph waits to be captured (benchmarks, warm-up)."""
         self.queue.join()
         graphs = getattr(self.model, "graphs", None)
-        while graphs is not None and graphs.capture_due(idle=True): time.sleep(0.01)
+        while graphs is not None and not self.stopping.is_set() and graphs.capture_due(idle=True): time.sleep(0.01)
         with self.lock: pass                                   # a capture in progress finishes
 
     def answer(self, req):
