@@ -134,13 +134,16 @@ class Server:
 
     def close(self, *, _atexit=False):
         """Stop the model thread after its current batch or an already-started CUDA graph capture; requests still queued fail, and so do later ones (submit)."""
+        if threading.current_thread() is self.thread:
+            with self.queue_lock:
+                self.stopping.set()
+            return
         with self.queue_lock:
             self.stopping.set()
             first = not self._closed
             self._closed = True
-        if threading.current_thread() is not self.thread:
-            self.thread.join()
-            self._drain_unclaimed([])
+        self.thread.join()
+        self._drain_unclaimed([])
         if first:
             if not _atexit:
                 atexit.unregister(self._atexit_cb)
@@ -179,6 +182,8 @@ class Server:
             with self.queue_lock:
                 if self.stopping.is_set():
                     return
+            # queue_lock is released before capture_pending() so _enqueue() is not stalled;
+            # a capture that wins the race against close() finishes (bounded by limit=1), and close() waits in join().
             graphs.capture_pending(limit=1)
 
     def _drain_unclaimed(self, unclaimed):

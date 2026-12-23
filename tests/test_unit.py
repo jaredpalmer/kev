@@ -988,20 +988,28 @@ def test_serve_worker_error_in_graph_capture_drains_queued_work(tiny_model, monk
 
 
 def test_serve_close_from_future_done_callback_does_not_deadlock(tiny_model, monkeypatch):
-    """A Future done-callback runs on the model thread; calling close() there must not raise 'cannot join current thread', and queued work still fails with 503."""
-    import sys, threading
+    """A Future done-callback runs on the model thread; calling close() there must not raise 'cannot join current thread',
+    must only signal stopping (leaving _closed, the atexit hook and switch interval to the first joining close), and queued
+    work still fails with 503."""
+    import atexit, sys, threading
     from fastapi import HTTPException
     from kev import serve
     tok, model = tiny_model
     orig_run = model.probs_batch
     busy, release = threading.Event(), threading.Event()
-    callback_errors = []
+    callback_errors, unregistered = [], []
+    real_unregister = atexit.unregister
+
+    def spy_unregister(fn):
+        unregistered.append(fn)
+        return real_unregister(fn)
 
     def paused_run(*args):
         busy.set()
         assert release.wait(5)
         return orig_run(*args)
 
+    monkeypatch.setattr(atexit, "unregister", spy_unregister)
     monkeypatch.setattr(model, "probs_batch", paused_run)
     orig_interval = sys.getswitchinterval()
     s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
@@ -1027,10 +1035,84 @@ def test_serve_close_from_future_done_callback_does_not_deadlock(tiny_model, mon
         assert not s.thread.is_alive()
         assert callback_errors == []
         assert s.queue.empty() and s.queue.unfinished_tasks == 0
+        # Worker-side close() must NOT have dropped the atexit hook or restored switch_interval yet.
+        assert not s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == 0.0005
+        # First joining close() performs the one-time teardown.
+        s.close()
+        assert s._closed
+        assert unregistered.count(s._atexit_cb) == 1
         assert sys.getswitchinterval() == orig_interval
     finally:
         release.set()
         s.close()
+
+
+def test_serve_worker_close_keeps_atexit_hook_active_until_join(tiny_model, monkeypatch):
+    """After a worker-side close() while the model thread is still alive, the atexit hook remains registered so interpreter
+    exit still joins the live worker and restores sys.getswitchinterval() without calling atexit.unregister."""
+    import atexit, sys, threading
+    from kev import serve
+    tok, model = tiny_model
+    orig_run = model.probs_batch
+    busy, release_run = threading.Event(), threading.Event()
+    worker_closed, release_worker = threading.Event(), threading.Event()
+    atexit_returned = threading.Event()
+    unregistered = []
+    real_unregister = atexit.unregister
+
+    def spy_unregister(fn):
+        unregistered.append(fn)
+        return real_unregister(fn)
+
+    def paused_run(*args):
+        busy.set()
+        assert release_run.wait(5)
+        return orig_run(*args)
+
+    monkeypatch.setattr(atexit, "unregister", spy_unregister)
+    monkeypatch.setattr(model, "probs_batch", paused_run)
+    orig_interval = sys.getswitchinterval()
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        first = s.submit(rec)
+
+        def on_done(_f):
+            s.close()
+            worker_closed.set()
+            assert release_worker.wait(5)
+
+        first.add_done_callback(on_done)
+        assert busy.wait(5)
+        release_run.set()
+        assert worker_closed.wait(5)
+        # Worker called close() but is still alive inside on_done: hook and switch interval must still be intact.
+        assert s.thread.is_alive() and s.stopping.is_set()
+        assert not s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == 0.0005
+
+        # Simulated interpreter exit via _on_atexit() on another thread must block until the worker finishes.
+        def run_atexit():
+            s._on_atexit()
+            atexit_returned.set()
+
+        t = threading.Thread(target=run_atexit)
+        t.start()
+        assert not atexit_returned.wait(0.15)
+        release_worker.set()
+        t.join(5)
+        assert atexit_returned.is_set() and not s.thread.is_alive()
+        assert s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == orig_interval
+    finally:
+        release_run.set()
+        release_worker.set()
+        s.close()
+        real_unregister(s._atexit_cb)
 
 
 def test_serve_atexit_close_skips_unregister_during_atexit(tiny_model, monkeypatch):
