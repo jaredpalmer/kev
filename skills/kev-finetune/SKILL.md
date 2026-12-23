@@ -124,6 +124,12 @@ KEV_SERVE_SECRET=kev-serve-key KEV_SERVE_RUN=x-v1 modal deploy scripts/kev_modal
 
 Prints the URL of a TypeSafe System One endpoint (`POST /v1/systemone`, `GET /v1/models`) serving calibrated
 probabilities in bf16 on an L4 (0.8B/4B; `KEV_SERVE_GPU=A100-80GB` for 9B), scaling to zero after 5 idle minutes.
+
+Set `KEV_MAX_PENDING_ADMISSIONS` at deploy time to a positive integer to cap queued and running async request preparation
+(including tokenization) per server; excess requests get HTTP 503. Set `KEV_MAX_BODY_BYTES` to limit HTTP request bodies
+in bytes; oversized bodies get HTTP 413, and `0` disables the cap. If unset, Kev defaults to 64 pending admissions and a
+4 MiB body cap.
+
 Then change the user's existing client: TypeSafe SDK -> `base_url=URL, api_key=<key>, model="kev-latest"`; AI SDK or
 raw HTTP -> post the same body to `URL/v1/systemone` with `Authorization: Bearer <key>`. Instructions and option names
 must match training. Confirm with `evaluate --remote URL` (needs `KEV_REMOTE_API_KEY`). Details, local serving

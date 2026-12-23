@@ -68,6 +68,11 @@ Frankfurt and added ~150 ms to every round trip from the US). A pinned region co
 callers for latency-sensitive use. `KEV_TRUNCATE_STATES=1` reads the first 65,536 tokens of a longer document instead
 of refusing it (see Long documents under Troubleshooting).
 
+Set `KEV_MAX_PENDING_ADMISSIONS` at deploy time to a positive integer to cap queued and running async request preparation
+(including tokenization) per server; excess requests get HTTP 503. Set `KEV_MAX_BODY_BYTES` to limit HTTP request bodies
+in bytes; oversized bodies get HTTP 413, and `0` disables the cap. If unset, Kev defaults to 64 pending admissions and a
+4 MiB body cap.
+
 ### Throughput
 
 A container answers concurrent requests in batches: its model thread takes everything waiting and runs it through shared

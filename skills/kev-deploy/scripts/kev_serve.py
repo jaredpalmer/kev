@@ -17,7 +17,8 @@ KEV_FLASH=1 (direct HTTP through a Modal Server in KEV_REGION: bypasses the Func
 requests per container; keeps one paid GPU container up, since it cannot wake from zero quickly; the URL is
 https://<workspace>--<app>-kev.<region>.modal.direct), KEV_APP_NAME (default "kev"; one app per
 endpoint), KEV_TRUNCATE_STATES=1 (read the first 65,536 tokens of a longer state, and say so on every response, instead
-of refusing it with a 422). The image installs the kev package at
+of refusing it with a 422), KEV_MAX_PENDING_ADMISSIONS (positive limit on queued or running async request preparation,
+default 64), and KEV_MAX_BODY_BYTES (HTTP request body limit, default 4 MiB; 0 disables it). The image installs the kev package at
 KEV_REF; weights, compiled kernels and their autotuning results are cached on the `kev-hf-cache` volume, so only the first
 cold start downloads and compiles them. A request that waits longer than 150 s for a cold start gets an HTTP 303 to a
 result URL (Modal's web limit): follow redirects (`curl -L`) or warm the endpoint first.
@@ -27,7 +28,7 @@ import time
 
 import modal
 
-KEV_REF = "0a7b8d15dbac63baa096feb5893e414df81f48fc"   # github.com/jaredpalmer/kev commit whose kev package this endpoint runs
+KEV_REF = "4f35de8bd3d90552eb02b69e78e6717b693e3616"   # github.com/jaredpalmer/kev commit whose kev package this endpoint runs
 # GPU preference lists (Modal takes the first with capacity), from runs/serve-*/, runs/fused-27b-*/ and runs/serving-*/report.json in the repo.
 # An L4 is enough for the 0.8B but runs out of compute on the 4B; the L40S is the cheapest GPU that answers the 4B in tens
 # of milliseconds, the H100 the fastest for the 4B and 9B. The A100 is slower than the L40S here and costs more. Kev-27B
@@ -40,6 +41,7 @@ GPU_FOR = {"jaredpalmer/kev-0.8b": ["L4", "L40S"], "jaredpalmer/kev-4b": ["L40S"
 SETTINGS = {"KEV_MODEL": "jaredpalmer/kev-4b", "KEV_APP_NAME": "kev", "KEV_MIN_CONTAINERS": "0", "KEV_GPU": "", "KEV_REGION": "", "KEV_FLASH": "0",
             "KEV_TRUNCATE_STATES": "0"}   # read by kev.serve in the container (kev.serve.Server.truncate_states)
 SETTINGS = {k: os.environ.get(k, v) for k, v in SETTINGS.items()}
+SETTINGS.update({k: os.environ[k] for k in ("KEV_MAX_PENDING_ADMISSIONS", "KEV_MAX_BODY_BYTES") if k in os.environ})
 MODEL = SETTINGS["KEV_MODEL"]
 GPU = SETTINGS["KEV_GPU"].split(",") if SETTINGS["KEV_GPU"] else GPU_FOR.get(MODEL.split("@")[0])
 if not GPU:

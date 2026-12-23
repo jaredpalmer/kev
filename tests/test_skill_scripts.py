@@ -133,6 +133,35 @@ def test_modal_direct_server_requires_a_routing_region(monkeypatch):
         modal_deployment(monkeypatch, KEV_FLASH="1")
 
 
+@pytest.mark.parametrize("script", ["kev-deploy/scripts/kev_serve.py", "kev-finetune/scripts/kev_modal.py"])
+@pytest.mark.parametrize("limits", [
+    {},
+    {"KEV_MAX_PENDING_ADMISSIONS": "3", "KEV_MAX_BODY_BYTES": "16384"},
+    {"KEV_MAX_BODY_BYTES": "0"},
+    {"KEV_MAX_PENDING_ADMISSIONS": "1"},
+], ids=["unset", "both-set", "body-limit-disabled", "admissions-only"])
+def test_modal_image_serving_limits(monkeypatch, script, limits):
+    import modal
+    import runpy
+
+    limit_names = ("KEV_MAX_PENDING_ADMISSIONS", "KEV_MAX_BODY_BYTES")
+    for key in (*limit_names, "KEV_FLASH", "KEV_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in limits.items():
+        monkeypatch.setenv(key, value)
+
+    image_env = {}
+    original_env = modal.Image.env
+
+    def record_env(self, vars):
+        image_env.update({key: vars[key] for key in limit_names if key in vars})
+        return original_env(self, vars)
+
+    monkeypatch.setattr(modal.Image, "env", record_env)
+    runpy.run_path(str(ROOT / "skills" / script))
+    assert image_env == limits
+
+
 def record(state, dept="billing", urgent=True, level=1):
     return {"state": state, "questions": {
         "department": {**SPEC["questions"]["department"], "label": dept},
