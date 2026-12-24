@@ -133,7 +133,9 @@ class Server:
         self.close(_atexit=True)
 
     def close(self, *, _atexit=False):
-        """Stop the model thread after its current batch or an already-started CUDA graph capture; requests still queued fail, and so do later ones (submit)."""
+        """Stop the model thread after its current batch or claimed CUDA graph capture. The claim point is the
+        `stopping` check under `queue_lock` in `_capture_if_due()`: a capture that passes it can start after
+        shutdown is signaled, and close() waits for it. Requests still queued fail, and so do later ones (submit)."""
         if threading.current_thread() is self.thread:
             with self.queue_lock:
                 self.stopping.set()
