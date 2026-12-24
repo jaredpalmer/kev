@@ -895,6 +895,62 @@ def test_serve_shutdown_skips_graph_capture_racing_due_and_lock(tiny_model, monk
         s.close()
 
 
+def test_serve_shutdown_waits_for_claimed_graph_capture(monkeypatch):
+    """A capture claimed before close() can start after stopping is set, and close() must wait for it."""
+    import threading
+    from kev import serve
+
+    due, claimed, joining = threading.Event(), threading.Event(), threading.Event()
+    in_capture, release_capture = threading.Event(), threading.Event()
+    completed = []
+
+    def capture_pending(*, limit):
+        assert s.stopping.is_set()
+        in_capture.set()
+        assert release_capture.wait(5)
+        completed.append(limit)
+
+    graphs = SimpleNamespace(capture_due=lambda idle: due.is_set() and idle, capture_pending=capture_pending)
+    s = serve.Server(None, None, SimpleNamespace(graphs=graphs, prefix_min_tokens=0), "cpu", release_date="2026-01-01")
+    queue_lock, join_worker = s.queue_lock, s.thread.join
+
+    class PauseAfterClaim:
+        def __enter__(self):
+            queue_lock.acquire()
+
+        def __exit__(self, *exc):
+            queue_lock.release()
+            if threading.current_thread() is s.thread and not claimed.is_set():
+                claimed.set()
+                assert joining.wait(5)
+
+    def join(*args, **kwargs):
+        joining.set()
+        return join_worker(*args, **kwargs)
+
+    def close():
+        s.close()
+        completed.append("closed")
+
+    closer = threading.Thread(target=close)
+    monkeypatch.setattr(s, "queue_lock", PauseAfterClaim())
+    monkeypatch.setattr(s.thread, "join", join)
+    try:
+        due.set()
+        assert claimed.wait(5)
+        assert not in_capture.is_set()
+        closer.start()
+        assert in_capture.wait(5)
+        assert closer.is_alive()
+    finally:
+        release_capture.set()
+        if closer.ident is not None:
+            closer.join(5)
+        s.close()
+    assert not closer.is_alive()
+    assert completed == [1, "closed"]
+
+
 def test_serve_shutdown_during_active_capture_still_rejects_enqueue_immediately(tiny_model, monkeypatch):
     """close() called while a capture is already running must set stopping without blocking _enqueue() behind the capture."""
     import threading
