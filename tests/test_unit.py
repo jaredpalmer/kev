@@ -655,6 +655,499 @@ def test_serve_cancel_queued_request(admission_server, monkeypatch):
     assert s.batched_requests == 2
 
 
+def test_serve_shutdown_fails_dequeued_unclaimed_request(admission_server, monkeypatch):
+    """Work popped from the queue before close() claims nothing once stopping is set, and fails with 503."""
+    import asyncio, threading
+    from kev import serve
+    s = admission_server
+    get, put = s.queue.get, s.queue.put
+    hooked, dequeued, second_queued, release = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+
+    def paused_get(*args, **kwargs):
+        hooked.set()
+        item = get(*args, **kwargs)
+        if not dequeued.is_set():
+            dequeued.set()
+            assert release.wait(5)
+        return item
+
+    def track_put(item):
+        put(item)
+        if dequeued.is_set(): second_queued.set()
+
+    monkeypatch.setattr(s.queue, "get", paused_get)
+    monkeypatch.setattr(s.queue, "put", track_put)
+    assert hooked.wait(5)
+
+    async def exercise():
+        req = SystemOneRequest(**request(2))
+        first = asyncio.create_task(s.answer_async(req))
+        assert await asyncio.to_thread(dequeued.wait, 5)
+        second = asyncio.create_task(s.answer_async(req))
+        assert await asyncio.to_thread(second_queued.wait, 5)
+        closer = threading.Thread(target=s.close)
+        closer.start()
+        try:
+            assert await asyncio.to_thread(s.stopping.wait, 5)
+        finally:
+            release.set()
+        await asyncio.to_thread(closer.join, 5)
+        assert not closer.is_alive()
+        for task in (first, second):
+            with pytest.raises(serve.HTTPException) as stopped:
+                await asyncio.wait_for(task, 5)
+            assert stopped.value.status_code == 503 and stopped.value.detail == "the server is stopping"
+
+    asyncio.run(exercise())
+    assert s.batched_requests == 0
+    assert s.queue.empty() and s.queue.unfinished_tasks == 0
+
+
+def test_serve_shutdown_finishes_claimed_batch_and_fails_queued(admission_server, monkeypatch):
+    """An already-claimed batch finishes with 200 during close(), queued unclaimed work fails with 503, and a concurrent close() waits for both."""
+    import asyncio, threading
+    from kev import serve
+    s = admission_server
+    run, put = s.model.probs_batch, s.queue.put
+    busy, queued, release = threading.Event(), threading.Event(), threading.Event()
+
+    def paused_run(*args):
+        busy.set()
+        assert release.wait(10)
+        return run(*args)
+
+    def track_put(item):
+        put(item)
+        if busy.is_set(): queued.set()
+
+    monkeypatch.setattr(s.model, "probs_batch", paused_run)
+    monkeypatch.setattr(s.queue, "put", track_put)
+
+    async def exercise():
+        req = SystemOneRequest(**request(2))
+        claimed = asyncio.create_task(s.answer_async(req))
+        assert await asyncio.to_thread(busy.wait, 5)
+        waiting = asyncio.create_task(s.answer_async(req))
+        assert await asyncio.to_thread(queued.wait, 5)
+        closer1 = threading.Thread(target=s.close)
+        closer2 = threading.Thread(target=s.close)
+        closer1.start()
+        try:
+            assert await asyncio.to_thread(s.stopping.wait, 5)
+            closer2.start()
+            await asyncio.to_thread(closer2.join, 0.05)
+            assert closer2.is_alive()
+        finally:
+            release.set()
+        await asyncio.to_thread(closer1.join, 5)
+        await asyncio.to_thread(closer2.join, 5)
+        assert not closer1.is_alive() and not closer2.is_alive()
+        assert (await asyncio.wait_for(claimed, 10))["answers"]
+        with pytest.raises(serve.HTTPException) as stopped:
+            await asyncio.wait_for(waiting, 5)
+        assert stopped.value.status_code == 503 and stopped.value.detail == "the server is stopping"
+
+    asyncio.run(exercise())
+    assert s.batched_requests == 1
+    assert s.queue.empty() and s.queue.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("when", ["idle", "after_batch"])
+def test_serve_shutdown_skips_graph_capture(tiny_model, monkeypatch, when):
+    """close() stops the model thread without starting a new CUDA graph capture, and unblocks wait_idle()."""
+    import queue as queue_mod, threading
+    from kev import serve
+    tok, model = tiny_model
+    due, captured = threading.Event(), []
+    graphs = SimpleNamespace(admits=lambda *a, **kw: False, capture_due=lambda idle: due.is_set(), capture_pending=lambda limit=1: captured.append(limit))
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        if when == "idle":
+            get, entered = s.queue.get, threading.Event()
+            def paused_empty(*args, **kwargs):
+                if not entered.is_set():
+                    due.set()
+                    entered.set()
+                    assert s.stopping.wait(5)
+                    raise queue_mod.Empty
+                return get(*args, **kwargs)
+            monkeypatch.setattr(s.queue, "get", paused_empty)
+            assert entered.wait(5)
+            s.close()
+        else:
+            run, busy, release = s.model.probs_batch, threading.Event(), threading.Event()
+            def paused_run(*args):
+                busy.set()
+                assert release.wait(5)
+                return run(*args)
+            monkeypatch.setattr(s.model, "probs_batch", paused_run)
+            rec, _ = to_record(SystemOneRequest(**request(2)))
+            fut = s.submit(rec)
+            assert busy.wait(5)
+            due.set()
+            closer = threading.Thread(target=s.close)
+            closer.start()
+            try:
+                assert s.stopping.wait(5)
+            finally:
+                release.set()
+            closer.join(5)
+            assert not closer.is_alive()
+            assert fut.result(timeout=5)
+        assert captured == []
+        waiter = threading.Thread(target=s.wait_idle, daemon=True)
+        waiter.start()
+        waiter.join(1)
+        assert not waiter.is_alive()
+    finally:
+        due.clear()
+        s.close()
+
+
+@pytest.mark.parametrize("case", ["idle_due", "after_batch_due", "idle_lock", "after_batch_lock"])
+def test_serve_shutdown_skips_graph_capture_racing_due_and_lock(tiny_model, monkeypatch, case):
+    """close() arriving during capture_due() or while waiting for self.lock still skips capture_pending()."""
+    import threading, time
+    from kev import serve
+    tok, model = tiny_model
+    due, entered_due, release_due, captured = threading.Event(), threading.Event(), threading.Event(), []
+    after_batch = case.startswith("after_batch")
+    wait_lock = case.endswith("_lock")
+
+    def capture_due(idle):
+        if not due.is_set() or idle == after_batch:
+            return False
+        entered_due.set()
+        if not wait_lock:
+            assert release_due.wait(5)
+        return True
+
+    graphs = SimpleNamespace(admits=lambda *a, **kw: False, capture_due=capture_due, capture_pending=lambda limit=1: captured.append(limit))
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        if wait_lock:
+            lock_held, release_lock = threading.Event(), threading.Event()
+            def hold_lock():
+                with s.lock:
+                    lock_held.set()
+                    assert release_lock.wait(5)
+            if after_batch:
+                fut = s.submit(rec)
+                assert fut.result(timeout=5)
+                # Run a second request where we acquire s.lock right after probs_batch answers, before capture_due returns.
+                orig_due = graphs.capture_due
+                def lock_then_due(idle):
+                    if not due.is_set() or idle:
+                        return False
+                    entered_due.set()
+                    assert lock_held.wait(5)
+                    return True
+                graphs.capture_due = lock_then_due
+                due.set()
+                fut2 = s.submit(rec)
+                assert entered_due.wait(5)
+                holder = threading.Thread(target=hold_lock)
+                holder.start()
+                assert lock_held.wait(5)
+                time.sleep(0.02)
+                closer = threading.Thread(target=s.close)
+                closer.start()
+                assert s.stopping.wait(5)
+                release_lock.set()
+                holder.join(5); closer.join(5)
+                assert not holder.is_alive() and not closer.is_alive()
+                assert fut2.result(timeout=5)
+                graphs.capture_due = orig_due
+            else:
+                holder = threading.Thread(target=hold_lock)
+                holder.start()
+                assert lock_held.wait(5)
+                due.set()
+                assert entered_due.wait(5)
+                time.sleep(0.02)
+                closer = threading.Thread(target=s.close)
+                closer.start()
+                assert s.stopping.wait(5)
+                release_lock.set()
+                holder.join(5); closer.join(5)
+                assert not holder.is_alive() and not closer.is_alive()
+        else:
+            due.set()
+            fut = s.submit(rec) if after_batch else None
+            assert entered_due.wait(5)
+            closer = threading.Thread(target=s.close)
+            closer.start()
+            try:
+                assert s.stopping.wait(5)
+            finally:
+                release_due.set()
+            closer.join(5)
+            assert not closer.is_alive()
+            if fut is not None:
+                assert fut.result(timeout=5)
+        assert captured == []
+    finally:
+        due.clear()
+        release_due.set()
+        s.close()
+
+
+def test_serve_shutdown_during_active_capture_still_rejects_enqueue_immediately(tiny_model, monkeypatch):
+    """close() called while a capture is already running must set stopping without blocking _enqueue() behind the capture."""
+    import threading
+    from fastapi import HTTPException
+    from kev import serve
+    tok, model = tiny_model
+    due, in_capture, release_capture = threading.Event(), threading.Event(), threading.Event()
+    def slow_capture(limit=1):
+        in_capture.set()
+        assert release_capture.wait(5)
+    graphs = SimpleNamespace(admits=lambda *a, **kw: False, capture_due=lambda idle: due.is_set() and idle, capture_pending=slow_capture)
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        enc = s._encode(rec)
+        due.set()
+        assert in_capture.wait(5)
+        closer = threading.Thread(target=s.close)
+        closer.start()
+        try:
+            assert s.stopping.wait(2), "close() delayed stopping.set() behind an active capture"
+            with pytest.raises(HTTPException) as exc:
+                s._enqueue(enc)
+            assert exc.value.status_code == 503
+        finally:
+            release_capture.set()
+        closer.join(5)
+        assert not closer.is_alive()
+    finally:
+        due.clear()
+        release_capture.set()
+        s.close()
+
+
+@pytest.mark.parametrize("when", ["idle", "after_batch"])
+def test_serve_worker_error_in_graph_capture_drains_queued_work(tiny_model, monkeypatch, when):
+    """If the worker thread dies inside capture_pending(), queued requests still fail with 503, wait_idle() does not hang, and close() still restores switch_interval."""
+    import sys, threading
+    from fastapi import HTTPException
+    from kev import serve
+    tok, model = tiny_model
+    due, in_capture, release_capture = threading.Event(), threading.Event(), threading.Event()
+    thread_errors = []
+    orig_excepthook = threading.excepthook
+    monkeypatch.setattr(threading, "excepthook", lambda args: thread_errors.append(args.exc_value))
+
+    def failing_capture(limit=1):
+        in_capture.set()
+        assert release_capture.wait(5)
+        raise RuntimeError("simulated CUDA graph capture failure")
+
+    graphs = SimpleNamespace(
+        admits=lambda *a, **kw: False,
+        capture_due=lambda idle: due.is_set() and (idle if when == "idle" else not idle),
+        capture_pending=failing_capture,
+    )
+    monkeypatch.setattr(model, "graphs", graphs, raising=False)
+    orig_interval = sys.getswitchinterval()
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        due.set()
+        first = s.submit(rec) if when == "after_batch" else None
+        assert in_capture.wait(5)
+        if first is not None:
+            assert first.result(timeout=5)
+        queued = s.submit(rec)
+        release_capture.set()
+        s.thread.join(5)
+        assert not s.thread.is_alive()
+        assert any(isinstance(e, RuntimeError) and "simulated CUDA graph capture failure" in str(e) for e in thread_errors)
+        with pytest.raises(HTTPException) as exc:
+            queued.result(timeout=5)
+        assert exc.value.status_code == 503 and exc.value.detail == "the server is stopping"
+        assert s.queue.empty() and s.queue.unfinished_tasks == 0
+        waiter = threading.Thread(target=s.wait_idle)
+        waiter.start()
+        waiter.join(5)
+        assert not waiter.is_alive()
+        with pytest.raises(HTTPException) as late:
+            s.submit(rec)
+        assert late.value.status_code == 503
+        s.close()
+        assert sys.getswitchinterval() == orig_interval
+    finally:
+        due.clear()
+        release_capture.set()
+        s.close()
+        monkeypatch.setattr(threading, "excepthook", orig_excepthook)
+
+
+def test_serve_close_from_future_done_callback_does_not_deadlock(tiny_model, monkeypatch):
+    """A Future done-callback runs on the model thread; calling close() there must not raise 'cannot join current thread',
+    must only signal stopping (leaving _closed, the atexit hook and switch interval to the first joining close), and queued
+    work still fails with 503."""
+    import atexit, sys, threading
+    from fastapi import HTTPException
+    from kev import serve
+    tok, model = tiny_model
+    orig_run = model.probs_batch
+    busy, release = threading.Event(), threading.Event()
+    callback_errors, unregistered = [], []
+    real_unregister = atexit.unregister
+
+    def spy_unregister(fn):
+        unregistered.append(fn)
+        return real_unregister(fn)
+
+    def paused_run(*args):
+        busy.set()
+        assert release.wait(5)
+        return orig_run(*args)
+
+    monkeypatch.setattr(atexit, "unregister", spy_unregister)
+    monkeypatch.setattr(model, "probs_batch", paused_run)
+    orig_interval = sys.getswitchinterval()
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        first = s.submit(rec)
+
+        def on_done(_f):
+            try:
+                s.close()
+            except BaseException as e:
+                callback_errors.append(e)
+
+        first.add_done_callback(on_done)
+        assert busy.wait(5)
+        queued = s.submit(rec)
+        release.set()
+        assert first.result(timeout=5)
+        with pytest.raises(HTTPException) as exc:
+            queued.result(timeout=5)
+        assert exc.value.status_code == 503 and exc.value.detail == "the server is stopping"
+        s.thread.join(5)
+        assert not s.thread.is_alive()
+        assert callback_errors == []
+        assert s.queue.empty() and s.queue.unfinished_tasks == 0
+        # Worker-side close() must NOT have dropped the atexit hook or restored switch_interval yet.
+        assert not s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == 0.0005
+        # First joining close() performs the one-time teardown.
+        s.close()
+        assert s._closed
+        assert unregistered.count(s._atexit_cb) == 1
+        assert sys.getswitchinterval() == orig_interval
+    finally:
+        release.set()
+        s.close()
+
+
+def test_serve_worker_close_keeps_atexit_hook_active_until_join(tiny_model, monkeypatch):
+    """After a worker-side close() while the model thread is still alive, the atexit hook remains registered so interpreter
+    exit still joins the live worker and restores sys.getswitchinterval() without calling atexit.unregister."""
+    import atexit, sys, threading
+    from kev import serve
+    tok, model = tiny_model
+    orig_run = model.probs_batch
+    busy, release_run = threading.Event(), threading.Event()
+    worker_closed, release_worker = threading.Event(), threading.Event()
+    atexit_returned = threading.Event()
+    unregistered = []
+    real_unregister = atexit.unregister
+
+    def spy_unregister(fn):
+        unregistered.append(fn)
+        return real_unregister(fn)
+
+    def paused_run(*args):
+        busy.set()
+        assert release_run.wait(5)
+        return orig_run(*args)
+
+    monkeypatch.setattr(atexit, "unregister", spy_unregister)
+    monkeypatch.setattr(model, "probs_batch", paused_run)
+    orig_interval = sys.getswitchinterval()
+    s = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        rec, _ = to_record(SystemOneRequest(**request(2)))
+        first = s.submit(rec)
+
+        def on_done(_f):
+            s.close()
+            worker_closed.set()
+            assert release_worker.wait(5)
+
+        first.add_done_callback(on_done)
+        assert busy.wait(5)
+        release_run.set()
+        assert worker_closed.wait(5)
+        # Worker called close() but is still alive inside on_done: hook and switch interval must still be intact.
+        assert s.thread.is_alive() and s.stopping.is_set()
+        assert not s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == 0.0005
+
+        # Simulated interpreter exit via _on_atexit() on another thread must block until the worker finishes.
+        def run_atexit():
+            s._on_atexit()
+            atexit_returned.set()
+
+        t = threading.Thread(target=run_atexit)
+        t.start()
+        assert not atexit_returned.wait(0.15)
+        release_worker.set()
+        t.join(5)
+        assert atexit_returned.is_set() and not s.thread.is_alive()
+        assert s._closed
+        assert s._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == orig_interval
+    finally:
+        release_run.set()
+        release_worker.set()
+        s.close()
+        real_unregister(s._atexit_cb)
+
+
+def test_serve_atexit_close_skips_unregister_during_atexit(tiny_model, monkeypatch):
+    """Explicit close() unregisters the atexit callback once, while the atexit handler itself does not call atexit.unregister during teardown."""
+    import atexit, sys
+    from kev import serve
+    tok, model = tiny_model
+    unregistered = []
+    real_unregister = atexit.unregister
+
+    def spy_unregister(fn):
+        unregistered.append(fn)
+        return real_unregister(fn)
+
+    monkeypatch.setattr(atexit, "unregister", spy_unregister)
+    orig_interval = sys.getswitchinterval()
+
+    # 1. Simulated interpreter exit via _on_atexit(): must NOT call atexit.unregister
+    s1 = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    try:
+        s1._on_atexit()
+        assert not s1.thread.is_alive()
+        assert s1._atexit_cb not in unregistered
+        assert sys.getswitchinterval() == orig_interval
+    finally:
+        real_unregister(s1._atexit_cb)
+
+    # 2. Explicit close(): MUST call atexit.unregister once
+    s2 = serve.Server(SimpleNamespace(release_date=lambda: "2026-01-01"), tok, model, "cpu")
+    s2.close()
+    s2.close()
+    assert unregistered.count(s2._atexit_cb) == 1
+    assert sys.getswitchinterval() == orig_interval
+
+
 def test_serve_refuses_an_over_length_state(tiny_serve):
     """The default: a state one token over the limit is a 422 that says how long it is, the limit, and how to fix it
     (the TypeSafe SDKs raise it as TypeSafeUnprocessableEntityError with this text: tests/test_api.py)."""
