@@ -40,16 +40,22 @@ def json_value(value):
 
 def rows_from(path):
     path = Path(path)
+    # utf-8-sig drops the byte order mark Excel writes in "CSV UTF-8"; otherwise it becomes part of the first column's name
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         # split on "\n" only: str.splitlines() also breaks on U+2028, U+2029 and U+0085, which json.dumps(ensure_ascii=False) leaves unescaped
-        for line in path.read_text(encoding="utf-8").split("\n"):
+        for line in path.read_text(encoding="utf-8-sig").split("\n"):
             if line.strip(): yield loads(line)
     elif path.suffix.lower() == ".json":
-        data = loads(path.read_text(encoding="utf-8"))
+        data = loads(path.read_text(encoding="utf-8-sig"))
         yield from (data if isinstance(data, list) else data.get("rows") or data.get("data") or [])
     else:
-        with path.open(encoding="utf-8", newline="") as f:
+        with path.open(encoding="utf-8-sig", newline="") as f:
             yield from csv.DictReader(f, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
+
+
+def single_state(value):
+    """One column's state: an object or list stays JSON, which Kev renders as it does when serving; anything else is text."""
+    return value if isinstance(value, (dict, list)) else str(value)
 
 
 def get(row, column):
@@ -126,8 +132,8 @@ def main():
         for n, row in enumerate(rows_from(a.data), 1):
             if a.limit and n > a.limit: break
             values = {c: json_value(get(row, c)) for c in state_cols}
-            if all(v in (None, "") for v in values.values()): skipped["empty state"] += 1; continue
-            state = str(values[state_cols[0]]) if len(state_cols) == 1 else {c: v for c, v in values.items() if v not in (None, "")}
+            if all(v in (None, "", {}, []) for v in values.values()): skipped["empty state"] += 1; continue
+            state = single_state(values[state_cols[0]]) if len(state_cols) == 1 else {c: v for c, v in values.items() if v not in (None, "")}
             record = {"state": state, "questions": {}}
             reason = None
             for qid, q in questions.items():
