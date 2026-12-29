@@ -107,6 +107,9 @@ class Server:
     lock: threading.Lock = field(default_factory=threading.Lock)
     batches: int = 0
     batched_requests: int = 0
+    stats_input_tokens: int = 0      # Σ record tokens (enc["ids"]) over every request that ran
+    stats_latency_ms: float = 0.0    # Σ batch model time, once per batch — the prefill-time total a tok/s reader needs
+    in_progress: int = 0             # requests in the batch the model thread is running; 0 while idle
     release_date: str = field(default="")   # for the TypeSafe model card; resolved once (may ask the Hub)
     truncate_states: bool = field(default_factory=lambda: TRUNCATE_STATES)   # KEV_TRUNCATE_STATES; off: an over-length state is refused (kev.model.admit)
 
@@ -216,14 +219,18 @@ class Server:
                     unclaimed = []
                 for _ in range(len(batch) - len(active)): self.queue.task_done()
                 if not active: continue
+                self.in_progress = len(active)
                 try:
                     with self.lock: results = self._run([enc for enc, _ in active])
                 except Exception as e:   # every request of the batch gets the error; the thread lives on
                     traceback.clear_frames(e.__traceback__)   # the batch's futures keep the exception, and its frames held the failed pass's tensors (142 MiB, a 3,578-token state on Kev-0.8B); the traceback keeps its lines
                     results = [e] * len(active)
-                for (_, done), result in zip(active, results):
-                    (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
-                    self.queue.task_done()
+                try:
+                    for (_, done), result in zip(active, results):
+                        (done.set_exception if isinstance(result, Exception) else done.set_result)(result)
+                        self.queue.task_done()
+                finally:
+                    self.in_progress = 0
                 self._capture_if_due(graphs, idle=False)
         finally:
             with self.queue_lock:
@@ -247,6 +254,7 @@ class Server:
         sync(self.device); dt = round((time.time() - t) * 1000, 1)
         self.prefix_cache.store(keys, cached, prefixes)
         self.batches += 1; self.batched_requests += len(encs)
+        self.stats_input_tokens += sum(len(enc["ids"]) for enc in encs); self.stats_latency_ms += dt
         return [([q.tolist() for q in p], {"tokens": len(enc["ids"]), "state_tokens": enc["state_tokens"], "state_tokens_used": enc["seg"].count(0),
                                            "latency_ms": dt, "prefix_cache_hit": c is not None})   # state_tokens: the request's state; _used: what the model read (less only when truncated)
                 for enc, p, c in zip(encs, ps, cached)]
@@ -435,7 +443,9 @@ def truncation_marks(body, part):
 @app.get("/v1/models")
 def models():
     """One TypeSafe model card (name, description, release_date) per accepted model name, plus the Kev serving details
-    a client may ignore: the run, the base, the device, the backend and precision, the temperature, prefix-cache stats."""
+    a client may ignore: the run, the base, the device, the backend and precision, the temperature, prefix-cache stats,
+    and cumulative telemetry counters (stats) for passive monitors: requests and batches served, input tokens and batch
+    model time accumulated, and how many requests the model thread is running right now."""
     s = server()
     ck, meta = s.checkpoint, s.checkpoint.meta
     card = {"description": f"Kev pointer head on {meta.base}, serving {ck.requested} at temperature {s.model.head.temperature:.2f}",
@@ -445,7 +455,9 @@ def models():
             "cuda_graphs": graphs.stats() if (graphs := getattr(s.model, "graphs", None)) else None,
             "prefix_cache": {"size": s.prefix_cache.size, "min_state_tokens": s.prefix_cache.min_tokens, "max_tokens": s.prefix_cache.max_tokens, "hits": s.prefix_cache.hits,
                              "misses": s.prefix_cache.misses, "cached_states": len(s.prefix_cache.entries), "oom_retries": s.prefix_cache.oom_retries},
-            "batches": {"count": s.batches, "requests": s.batched_requests, "queued": s.queue.qsize()}}
+            "batches": {"count": s.batches, "requests": s.batched_requests, "queued": s.queue.qsize()},
+            "stats": {"requests": s.batched_requests, "batches": s.batches, "input_tokens_total": s.stats_input_tokens,
+                      "latency_ms_total": round(s.stats_latency_ms, 1), "in_progress": s.in_progress}}
     return {"models": [{"name": name, **card} for name in MODEL_NAMES]}
 
 
