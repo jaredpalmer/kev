@@ -576,6 +576,18 @@ def test_convert_single_column_scalars_stay_text_and_empty_containers_are_skippe
     assert "skipped 4: empty state" in capsys.readouterr().out
 
 
+def test_convert_several_columns_keep_empty_containers(tmp_path, monkeypatch, capsys):
+    """Only a single column's {} or [] is an empty state; among several columns it is kept, and only null and "" are left out."""
+    spec, src, out = tmp_path / "workload.json", tmp_path / "rows.jsonl", tmp_path / "out.jsonl"
+    spec.write_text(json.dumps(RATING_SPEC), encoding="utf-8")
+    rows = [{"items": [], "meta": {}}, {"items": [], "meta": None}, {"items": "", "meta": None}]
+    src.write_text("".join(json.dumps({**row, "rating": 1}) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["convert_data.py", str(spec), str(src), "--state", "items,meta", "--out", str(out)])
+    assert convert_data.main() == 0
+    assert [json.loads(line)["state"] for line in out.read_text(encoding="utf-8").split("\n") if line] == [{"items": [], "meta": {}}, {"items": []}]
+    assert "skipped 1: empty state" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 @pytest.mark.parametrize("name,text", [
     ("t.csv", "subject,body,rating\r\nServer down,Please help,1\r\n"),

@@ -104,7 +104,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec", help="workload spec with the questions (assets/workload.example.json shape)")
     ap.add_argument("data", help="CSV, TSV, JSON array or JSONL with one labelled example per row")
-    ap.add_argument("--state", required=True, help="column(s) holding the input text; several columns (comma-separated) become an object state")
+    ap.add_argument("--state", required=True, help="column(s) holding the input: one column is its text, or its JSON object or list kept as JSON; several columns (comma-separated) become an object state")
     ap.add_argument("--label", action="append", default=[], metavar="QID=COLUMN", help="which column labels which question (repeatable; default: a column named like the question id)")
     ap.add_argument("--map", action="append", default=[], metavar="QID=FROM:TO,FROM:TO", help="rename label values before matching (repeatable)")
     ap.add_argument("--score-offset", type=int, default=0, help="subtract this from numeric score labels (1 for 1..N ratings)")
@@ -132,7 +132,9 @@ def main():
         for n, row in enumerate(rows_from(a.data), 1):
             if a.limit and n > a.limit: break
             values = {c: json_value(get(row, c)) for c in state_cols}
-            if all(v in (None, "", {}, []) for v in values.values()): skipped["empty state"] += 1; continue
+            # {} or [] is empty as the whole state, but in one of several columns it is a value like any other
+            empty = (None, "", {}, []) if len(state_cols) == 1 else (None, "")
+            if all(v in empty for v in values.values()): skipped["empty state"] += 1; continue
             state = single_state(values[state_cols[0]]) if len(state_cols) == 1 else {c: v for c, v in values.items() if v not in (None, "")}
             record = {"state": state, "questions": {}}
             reason = None
