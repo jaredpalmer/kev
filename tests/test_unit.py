@@ -602,6 +602,7 @@ def test_serve_pending_admission(admission_server, monkeypatch, action):
         monkeypatch.setattr(serve, "admit", admit)
         assert asyncio.run(s.answer_async(SystemOneRequest(**request(1))))["answers"]
         assert s.batched_requests == 1
+        assert s.stats_input_tokens > 0 and s.stats_latency_ms > 0 and s.in_progress == 0
 
 
 def test_serve_stopped_skips_preparation(admission_server, monkeypatch):
@@ -1415,6 +1416,8 @@ def test_serve_models_card_reports_the_state_limit(tiny_model, monkeypatch):
         with TestClient(serve.app) as client:
             card = client.get("/v1/models").json()["models"][0]
         assert card["max_state_tokens"] == 65536 and card["truncate_states"] is False
+        b = card["batches"]
+        assert b["input_tokens_total"] == 0 and b["latency_ms_total"] == 0.0 and b["in_progress"] == 0
     finally:
         s.close()
 
