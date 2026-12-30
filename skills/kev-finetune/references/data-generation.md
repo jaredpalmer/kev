@@ -9,7 +9,7 @@ verdicts, a CRM with lead scores, a spreadsheet someone filled in.
 
 ```bash
 python3 scripts/convert_data.py workload.json tickets.csv \
-    --state subject,body \                        # one column = string state; several = object state {column: value}
+    --state subject,body \                        # one column = its value (text, or a JSON object / list as is); several = object state {column: value}
     --label department=team --label escalate=was_escalated --label priority=prio_1_to_3 \
     --map department="Billing Ops:billing,Ship:shipping" --score-offset 1 \
     --out data/support.real.jsonl

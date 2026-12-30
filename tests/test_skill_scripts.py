@@ -548,6 +548,63 @@ def test_convert_jsonl_keeps_choice_and_noul(tmp_path, monkeypatch):
     assert row["questions"]["frustration"]["label"] == 0
 
 
+@pytest.mark.parametrize("suffix", [".jsonl", ".json"])
+@pytest.mark.parametrize("state", [
+    [{"role": "customer", "content": "It's down\nsince 9am"}, {"role": "agent", "content": "Looking"}],
+    {"subject": "Outage", "vip": True, "note": None, "score": 1.5, "nested": {"n": 0.25}},
+])
+def test_convert_single_column_keeps_object_and_list_state(tmp_path, monkeypatch, state, suffix):
+    """One --state column holding an object or list stays JSON, as with several columns, so training renders it like serving does."""
+    spec, src, out = tmp_path / "workload.json", tmp_path / f"rows{suffix}", tmp_path / "out.jsonl"
+    spec.write_text(json.dumps(RATING_SPEC), encoding="utf-8")
+    row = json.dumps({"meta": {"input": state}, "rating": 1})
+    src.write_text(f"[{row}]" if suffix == ".json" else row + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["convert_data.py", str(spec), str(src), "--state", "meta.input", "--out", str(out)])
+    assert convert_data.main() == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["state"] == state
+    assert split_data.check_record(written) == []
+
+
+def test_convert_single_column_scalars_stay_text_and_empty_containers_are_skipped(tmp_path, monkeypatch, capsys):
+    spec, src, out = tmp_path / "workload.json", tmp_path / "rows.jsonl", tmp_path / "out.jsonl"
+    spec.write_text(json.dumps(RATING_SPEC), encoding="utf-8")
+    src.write_text("".join(json.dumps({"body": body, "rating": 1}) + "\n" for body in ("text", 7, 1.5, 0, False, {}, [], "", None)), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["convert_data.py", str(spec), str(src), "--state", "body", "--out", str(out)])
+    assert convert_data.main() == 0
+    assert [json.loads(line)["state"] for line in out.read_text(encoding="utf-8").split("\n") if line] == ["text", "7", "1.5", "0", "False"]
+    assert "skipped 4: empty state" in capsys.readouterr().out
+
+
+def test_convert_several_columns_keep_empty_containers(tmp_path, monkeypatch, capsys):
+    """Only a single column's {} or [] is an empty state; among several columns it is kept, and only null and "" are left out."""
+    spec, src, out = tmp_path / "workload.json", tmp_path / "rows.jsonl", tmp_path / "out.jsonl"
+    spec.write_text(json.dumps(RATING_SPEC), encoding="utf-8")
+    rows = [{"items": [], "meta": {}}, {"items": [], "meta": None}, {"items": "", "meta": None}]
+    src.write_text("".join(json.dumps({**row, "rating": 1}) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["convert_data.py", str(spec), str(src), "--state", "items,meta", "--out", str(out)])
+    assert convert_data.main() == 0
+    assert [json.loads(line)["state"] for line in out.read_text(encoding="utf-8").split("\n") if line] == [{"items": [], "meta": {}}, {"items": []}]
+    assert "skipped 1: empty state" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize("name,text", [
+    ("t.csv", "subject,body,rating\r\nServer down,Please help,1\r\n"),
+    ("t.tsv", "subject\tbody\trating\r\nServer down\tPlease help\t1\r\n"),
+    ("t.jsonl", '{"subject":"Server down","body":"Please help","rating":1}\n'),
+    ("t.json", '[{"subject":"Server down","body":"Please help","rating":1}]'),
+])
+def test_convert_ignores_a_leading_byte_order_mark(tmp_path, monkeypatch, name, text, encoding):
+    """Excel's "CSV UTF-8" starts with U+FEFF, which must not become part of the first column's name."""
+    spec, src, out = tmp_path / "workload.json", tmp_path / name, tmp_path / "out.jsonl"
+    spec.write_text(json.dumps(RATING_SPEC), encoding="utf-8")
+    src.write_bytes(text.encode(encoding))
+    monkeypatch.setattr(sys, "argv", ["convert_data.py", str(spec), str(src), "--state", "subject,body", "--out", str(out)])
+    assert convert_data.main() == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["state"] == {"subject": "Server down", "body": "Please help"}
+
+
 def test_jsonl_readers_keep_unicode_line_separators(tmp_path, monkeypatch, capsys):
     """U+2028, U+2029 and U+0085 stay inside one JSONL record, and a later broken line keeps its line number."""
     separators = ("\u2028", "\u2029", "\u0085")
