@@ -551,6 +551,47 @@ def test_rows_hidden_replicates_cache_without_changing_prefix(monkeypatch):
     assert linear.has_previous_state[0] and len(cache.layers) == 2
 
 
+def test_fused_shared_prefix_routes_through_prefix_cache_and_blocks_grad(tiny_base, monkeypatch):
+    """On a fused hybrid backbone (kev.fused_qwen35.fuse sets _kev_fused), shared_prefix=True reuses the prefix cache
+    under no_grad instead of calling kev.shared_prefix.branch_hidden, and refuses grad-enabled calls."""
+    import kev.shared_prefix as SP
+    from kev.model import load_tokenizer
+    tok = load_tokenizer(str(tiny_base / "base"))
+    torch.manual_seed(0)
+    model = DecisionModel(str(tiny_base / "base"), tok, "cpu")
+    model.eval()
+    recs = [
+        {"state": "it is charged twice", "questions": [
+            {"instr": "which team", "options": ["billing", "shipping"], "label": 0},
+            {"instr": "refund needed", "options": ["false", "true"], "label": 1},
+        ]},
+        {"state": "angry customer called again about late order", "questions": [
+            {"instr": "sentiment", "options": ["calm", "angry", "happy"], "label": 1},
+            {"instr": "escalate", "options": ["false", "true"], "label": 1},
+        ]},
+    ]
+    encs = [model.encode(tok, r) for r in recs]
+    with torch.no_grad():
+        want = model.forward_rows_batch(encs, shared_prefix=False)
+    model.lm._kev_fused = True
+    monkeypatch.setattr(SP, "branch_hidden", lambda *a, **k: (_ for _ in ()).throw(AssertionError("branch_hidden called on fused backbone")))
+    with torch.no_grad():
+        got_rows = model.forward_rows_batch(encs, shared_prefix=True)
+        got_batch = model.forward_batch(encs, shared_prefix=True)
+        for w_rec, r_rec, b_rec in zip(want, got_rows, got_batch):
+            assert len(w_rec) == len(r_rec) == len(b_rec)
+            for w, r, b in zip(w_rec, r_rec, b_rec):
+                assert torch.allclose(r, w, atol=1e-5) and torch.allclose(b, w, atol=1e-5)
+        _, cache, _ = model.prefix(encs[0])
+        from_logits = [torch.softmax(z, -1).cpu() for z in model.branch_logits_from_prefix(encs[0], cache)]
+        from_probs = model._branch_rows_from_prefix(encs[0], cache)
+        assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(from_logits, from_probs))
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="no backward pass") as exc:
+            model.forward_rows_batch(encs, shared_prefix=True)
+        assert "LoadOptions(fused=False)" in str(exc.value)
+
+
 def test_bearer_auth_and_request_id(monkeypatch):
     """KEV_API_KEY (kev.serve.API_KEY) gates /v1/*; every response carries the request id the TypeSafe clients read."""
     from fastapi.testclient import TestClient
