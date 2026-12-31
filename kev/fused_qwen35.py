@@ -105,14 +105,16 @@ def mlp_forward(self, x):
     return self.down_proj(swiglu(gate, up))
 
 
-def decoder_forward(self, hidden_states, position_embeddings, attention_mask=None, position_ids=None, past_key_values=None, **kwargs):
+def decoder_forward(self, hidden_states, position_embeddings, attention_mask=None, position_ids=None, past_key_values=None, *,
+                    cache=None, **kwargs):
     """Qwen3_5DecoderLayer.forward with fused norms: the post-mixer norm also adds the residual."""
+    cache = past_key_values if cache is None else cache
     residual = hidden_states
     h = rms_norm(hidden_states, self.input_norm_weight, None, eps=self.input_layernorm.eps)
     if self.block_type == "linear_attention":
-        h = self.linear_attn(hidden_states=h, cache_params=past_key_values, attention_mask=attention_mask, **kwargs)
+        h = self.linear_attn(hidden_states=h, cache_params=cache, attention_mask=attention_mask, **kwargs)
     else:
-        h, _ = self.self_attn(hidden_states=h, attention_mask=attention_mask, position_ids=position_ids, past_key_values=past_key_values,
+        h, _ = self.self_attn(hidden_states=h, attention_mask=attention_mask, position_ids=position_ids, past_key_values=cache,
                               position_embeddings=position_embeddings, **kwargs)
     h, residual = rms_norm(h, self.post_norm_weight, None, residual=residual, eps=self.post_attention_layernorm.eps, prenorm=True)
     return residual + self.mlp(h)

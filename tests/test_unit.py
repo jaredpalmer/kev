@@ -274,6 +274,77 @@ def test_fused_default_needs_pinned_fla(monkeypatch):
     assert not fused_available()
 
 
+@torch.no_grad()
+def test_fused_decoder_preserves_the_serving_cache(monkeypatch):
+    """The HF text model must pass the same prefix cache through the fused decoder to both mixers."""
+    import inspect, sys
+    from importlib.util import find_spec, module_from_spec
+    from types import MethodType
+    from transformers import DynamicCache, Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
+    def rms_norm(x, *args, residual=None, prenorm=False, **kwargs):
+        return (x, residual) if prenorm else x
+
+    with monkeypatch.context() as imports:
+        for module, symbols in {
+            "fla.modules.activations": ("sigmoidglu", "swiglu"),
+            "fla.modules.conv": ("causal_conv1d",),
+            "fla.modules.fused_norm_gate": ("rms_norm_gated",),
+            "fla.modules.layernorm": ("rms_norm",),
+            "fla.ops.gated_delta_rule": ("chunk_gated_delta_rule",),
+        }.items():
+            imports.setitem(sys.modules, module, SimpleNamespace(**dict.fromkeys(symbols)))
+        imports.setattr(sys.modules["fla.modules.layernorm"], "rms_norm", rms_norm)
+        spec = find_spec("kev.fused_qwen35")
+        fused = module_from_spec(spec)
+        spec.loader.exec_module(fused)
+
+    config = Qwen3_5TextConfig(vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                               num_attention_heads=2, num_key_value_heads=1, head_dim=8, linear_num_key_heads=1,
+                               linear_num_value_heads=1, linear_key_head_dim=8, linear_value_head_dim=8,
+                               layer_types=["linear_attention", "full_attention"])
+    model = Qwen3_5TextModel(config).eval()
+    seen = []
+
+    def linear(hidden_states, cache_params=None, **kwargs):
+        assert "cache" not in kwargs
+        seen.append(cache_params)
+        return hidden_states
+
+    def attention(hidden_states, past_key_values=None, **kwargs):
+        assert "cache" not in kwargs
+        seen.append(past_key_values)
+        if past_key_values is not None:
+            kv = hidden_states[:, None, :, :config.head_dim]
+            past_key_values.update(kv, kv, 1)
+        return hidden_states, None
+
+    for layer in model.layers:
+        layer.forward = MethodType(fused.decoder_forward, layer)
+        layer.input_norm_weight = layer.post_norm_weight = None
+        layer.mlp = torch.nn.Identity()
+    model.layers[0].linear_attn.forward = linear
+    model.layers[1].self_attn.forward = attention
+
+    cache = DynamicCache(config=config)
+    key = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+    model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=True, **{key: cache})
+    assert cache.get_seq_length(layer_idx=1) == 3
+    model(input_ids=torch.tensor([[4, 5]]), use_cache=True, **{key: cache})
+    assert cache.get_seq_length(layer_idx=1) == 5
+    assert seen == [cache] * 4
+
+    h = torch.zeros(1, 2, config.hidden_size)
+    for key in ("cache", "past_key_values", None):
+        seen.clear()
+        cache = DynamicCache(config=config) if key else None
+        kwargs = {key: cache} if key else {}
+        for layer in model.layers:
+            layer(h, position_embeddings=(), **kwargs)
+        assert seen == [cache, cache]
+
+
 def test_head_temperature_scales_logits_at_eval_only():
     """The pointer head divides logits by its temperature in eval mode only; argmax is unchanged; training sees T=1."""
     import torch
