@@ -2312,7 +2312,13 @@ def test_benchmark_report_records_the_kernel_environment(tiny_base, tmp_path, mo
     # a package kernel transformers bound is what gets named (json.dumps standing in for fla / causal-conv1d)
     assert P.bound_implementation(use_kernel_func_from_hub_with_fallback("dumps", "json")(lambda obj: None)) == "json.dumps"
     # a reference patched into the module (tests/test_model.py::_exact_kernels) and a rewritten forward (kev.fused_qwen35)
-    monkeypatch.setattr(Q, "causal_conv1d_fn", inspect.unwrap(Q.causal_conv1d_fn))
+    hook = Q.causal_conv1d_fn
+    if isinstance(hook, torch.nn.Module):
+        hook = inspect.getclosurevars(hook.forward).nonlocals["func"]
+    reference = inspect.unwrap(hook)
+    assert inspect.isfunction(reference)
+    assert P.bound_implementation(use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "json")(reference)) == f"{Q.__name__}.causal_conv1d_fn"
+    monkeypatch.setattr(Q, "causal_conv1d_fn", reference)
     def deltanet_forward(self, *a, **k): pass
     layer = next(m for m in models[0].lm.modules() if isinstance(m, Q.Qwen3_5GatedDeltaNet))
     layer.forward = types.MethodType(deltanet_forward, layer)

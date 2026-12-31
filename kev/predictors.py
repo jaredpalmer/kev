@@ -58,9 +58,14 @@ def long_row_kernels():
 
 def bound_implementation(fn):
     """The function transformers actually calls for one of its kernel hooks: `use_kernel_func_from_hub_with_fallback`
-    wraps the PyTorch reference and binds the package's kernel (fla, causal-conv1d) as `implementation` when it imports;
-    any other function (unwrapped, or patched in by a caller) is itself. -> "module.qualname"."""
-    impl = inspect.getclosurevars(fn).nonlocals.get("implementation", fn) if inspect.isfunction(fn) else fn
+    binds the package's kernel (fla, causal-conv1d) or the PyTorch reference as `implementation`. On newer transformers,
+    a kernels module wraps that function as `func` in its forward closure. Other callables keep their own name."""
+    wrapped = fn
+    if isinstance(fn, torch.nn.Module):
+        forward = fn.forward
+        if inspect.ismethod(forward) or inspect.isfunction(forward):
+            wrapped = inspect.getclosurevars(forward).nonlocals.get("func")
+    impl = inspect.getclosurevars(wrapped).nonlocals.get("implementation", fn) if inspect.isfunction(wrapped) else fn
     return f"{getattr(impl, '__module__', None)}.{getattr(impl, '__qualname__', type(impl).__name__)}"
 
 
