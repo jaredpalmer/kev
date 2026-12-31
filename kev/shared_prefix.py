@@ -18,6 +18,8 @@ random Qwen3.5 in tests/test_unit.py, Qwen3.5-0.8B-Base in tests/test_model.py).
 fp32 dots like TF32 and the shared prefix left-pads states, so it rounds differently from the row form: measured against the
 exact kernels, it is as far from the exact answer as the row form's own batchings are, with no systematic shift.
 """
+from functools import lru_cache
+import inspect
 import types
 
 import torch
@@ -47,13 +49,25 @@ class Prefix:
     def has_previous_state(self, layer_idx=None, state_idx=0):
         return self.conv is not None
 
+    def get_conv_state(self, layer_idx, state_idx=0):
+        return self.conv
+
+    def get_recurrent_state(self, layer_idx, state_idx=0):
+        return self.recurrent_states.get(state_idx)
+
+    def get_recurrent_states_to_keep(self, layer_idx=None):
+        return 0
+
+    def is_recording_past(self, layer_idx=None):
+        return bool(self.record_past)
+
     def update_conv_state(self, conv_input, layer_idx, conv_kernel_size, **kwargs):
         if self.conv is not None: return torch.cat([self.conv, conv_input], -1)   # the branch sees the state's last inputs
         self.conv = F.pad(conv_input, (max(0, conv_kernel_size - conv_input.shape[-1]), 0))[..., -conv_kernel_size:]
         return conv_input
 
-    def update_recurrent_state(self, recurrent_state, layer_idx, **kwargs):
-        self.recurrent_states.setdefault(0, recurrent_state)   # the state's final state; a branch's own is discarded
+    def update_recurrent_state(self, recurrent_state, layer_idx, state_idx=0, **kwargs):
+        self.recurrent_states.setdefault(state_idx, recurrent_state)   # the state's final state; a branch's own is discarded
         return recurrent_state
 
     def update(self, keys, values, layer_idx, *args, **kwargs):
@@ -122,13 +136,27 @@ def _forward(base, s_ids, s_pos, s_real, b_ids, b_pos, b_real, owner):
     return base.norm(h_b).float()
 
 
+@lru_cache
+def _cache_keyword(forward):
+    return "cache" if "cache" in inspect.signature(forward).parameters else "past_key_values"
+
+
 def _step(layer, h_s, h_b, ropes, masks, positions, s_real, owner):
     """One decoder layer: the state pass, then the branch pass reading what it left (`Prefix`). A single call on the layer
     (both passes call its plain `forward`), so an FSDP2 unit is gathered once for both and checkpointing replays both."""
     prefix = Prefix()
-    h_s = layer.forward(h_s, position_embeddings=ropes[0], attention_mask=masks[0], position_ids=positions[0], past_key_values=prefix)
-    prefix.branch(owner)
-    h_b = layer.forward(h_b, position_embeddings=ropes[1], attention_mask=masks[1], position_ids=positions[1], past_key_values=prefix)
+    forward = layer.forward
+    cache = {_cache_keyword(getattr(forward, "__func__", forward)): prefix}
+    ckpt = getattr(layer, "gradient_checkpointing", False)
+    if ckpt:
+        layer.gradient_checkpointing = False
+    try:
+        h_s = layer.forward(h_s, position_embeddings=ropes[0], attention_mask=masks[0], position_ids=positions[0], **cache)
+        prefix.branch(owner)
+        h_b = layer.forward(h_b, position_embeddings=ropes[1], attention_mask=masks[1], position_ids=positions[1], **cache)
+    finally:
+        if ckpt:
+            layer.gradient_checkpointing = True
     return h_s * s_real[..., None], h_b
 
 
