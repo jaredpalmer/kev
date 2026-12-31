@@ -2086,6 +2086,72 @@ def test_shared_prefix_unpadded_states_run_without_a_state_mask(tiny_base, check
     assert any(s[1] == s[2] == 23 + 1 for s in shapes)   # the padded pair's state mask
 
 
+def test_shared_prefix_cache_accessors():
+    """Prefix exposes the transformers 5.24+ linear-attention cache accessors before and after branch gather."""
+    from kev.shared_prefix import Prefix
+    prefix = Prefix()
+    assert not prefix.has_previous_state()
+    assert prefix.get_conv_state(0) is None
+    assert prefix.get_recurrent_state(0) is None
+    assert prefix.get_recurrent_states_to_keep(0) == 0
+    assert prefix.is_recording_past(0) is True
+
+    conv = torch.arange(6, dtype=torch.float32).reshape(2, 1, 3)
+    rec0 = torch.tensor([[1.0], [2.0]])
+    rec1 = torch.tensor([[3.0], [4.0]])
+    prefix.update_conv_state(conv, 0, conv_kernel_size=2)
+    prefix.update_recurrent_state(rec0, 0)
+    prefix.update_recurrent_state(rec1, 0, state_idx=1)
+    assert prefix.has_previous_state()
+    assert torch.equal(prefix.get_conv_state(0), conv[..., -2:])
+    assert torch.equal(prefix.get_recurrent_state(0), rec0)
+    assert torch.equal(prefix.get_recurrent_state(0, state_idx=1), rec1)
+
+    prefix.branch(torch.tensor([1, 1, 0]))
+    assert torch.equal(prefix.get_conv_state(0), conv[[1, 1, 0], :, -2:])
+    assert torch.equal(prefix.get_recurrent_state(0), rec0[[1, 1, 0]])
+    assert torch.equal(prefix.get_recurrent_state(0, state_idx=1), rec1[[1, 1, 0]])
+
+
+@pytest.mark.parametrize("kwarg,fail", [("past_key_values", False), ("cache", False), ("cache", True)])
+def test_shared_prefix_step_dispatches_cache_kwarg_and_restores_checkpointing(kwarg, fail):
+    """_step selects cache vs past_key_values from layer.forward and suppresses nested layer checkpointing."""
+    from kev.shared_prefix import Prefix, _step
+    seen = []
+
+    class PastLayer:
+        gradient_checkpointing = True
+
+        def forward(self, h, position_embeddings=None, attention_mask=None, position_ids=None, past_key_values=None):
+            seen.append((self.gradient_checkpointing, isinstance(past_key_values, Prefix)))
+            return h
+
+    class CacheLayer:
+        gradient_checkpointing = True
+
+        def forward(self, h, position_embeddings=None, attention_mask=None, position_ids=None, cache=None):
+            seen.append((self.gradient_checkpointing, isinstance(cache, Prefix)))
+            if fail and len(seen) == 2:
+                raise RuntimeError("boom")
+            return h
+
+    layer = PastLayer() if kwarg == "past_key_values" else CacheLayer()
+    h_s = torch.ones(1, 2, 3)
+    h_b = torch.ones(1, 1, 3)
+    s_real = torch.ones(1, 2, dtype=torch.bool)
+    args = (layer, h_s, h_b, (None, None), (None, None), (None, None), s_real, torch.tensor([0]))
+    if fail:
+        with pytest.raises(RuntimeError, match="boom"):
+            _step(*args)
+        assert len(seen) == 2
+    else:
+        out_s, out_b = _step(*args)
+        assert torch.equal(out_s, h_s) and torch.equal(out_b, h_b)
+        assert len(seen) == 2
+    assert seen == [(False, True), (False, True)]
+    assert layer.gradient_checkpointing is True
+
+
 def test_local_predictor_scores_long_rows_through_the_shared_prefix(tiny_base, tmp_path, monkeypatch):
     """kev.benchmark's predictor runs a record whose longest row exceeds kev.model.ROW_PASS_TOKENS (a state past 16k
     tokens) on a hybrid torch backbone through the shared prefix (the state once, not once per question): same logits as
