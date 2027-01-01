@@ -154,4 +154,5 @@ def fuse(lm):
         layer.input_norm_weight = 1.0 + layer.input_layernorm.weight.float()
         layer.post_norm_weight = 1.0 + layer.post_attention_layernorm.weight.float()
         layer.forward = types.MethodType(decoder_forward, layer)
+    lm._kev_fused = True
     return lm

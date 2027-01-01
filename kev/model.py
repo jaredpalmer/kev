@@ -366,8 +366,18 @@ class DecisionModel(nn.Module):
         nested logits as forward_batch. Exact isolation by construction (rows are independent); the state is recomputed
         per row (Q x state tokens), which training accepts; serving and probs() use the prefix cache instead. shared_prefix
         (training, hybrid Qwen3.5): the same rows computed with each state run once and its branches continuing from it,
-        gradients included (kev.shared_prefix)."""
+        gradients included (kev.shared_prefix). Fused inference backbones (kev.fused_qwen35.fuse) route shared_prefix=True
+        through the prefix cache under no_grad and refuse grad-enabled calls."""
         if shared_prefix:
+            if getattr(self.lm, "_kev_fused", False):
+                if torch.is_grad_enabled():
+                    raise RuntimeError("fused Qwen3.5 layers have no backward pass; load with LoadOptions(fused=False) for training")
+                out = []
+                for enc in encs:
+                    _, cache, _ = self.prefix(enc)
+                    out.append(self.branch_logits_from_prefix(enc, cache))
+                    del cache
+                return out
             from .shared_prefix import branch_hidden   # here, not at the top: the HF Space vendors model.py alone
             splits = [rows_of(e) for e in encs]
             return [[self.head(h[r["decide"]], h[torch.tensor(r["opts"], device=self.device)]) for h, r in zip(hs, rows)]
@@ -405,12 +415,16 @@ class DecisionModel(nn.Module):
     # Exact by construction: branch tokens never attend to each other across questions (block-causal mask) and the state
     # never sees the branches (causal), so the state's hidden states and KV are identical with or without the branches.
 
+    def branch_logits_from_prefix(self, enc, cache):
+        """Row-form logits for branches continuing a cached state (the forward_rows_batch layout, minus the recomputed state)."""
+        S, _, rows = rows_of(enc)
+        hs = self._rows_hidden([(r["ids"], r["pos"]) for r in rows], cache=cache, prefix_len=len(S))
+        return [self.head(h[r["decide"]], h[torch.tensor(r["opts"], device=self.device)]) for h, r in zip(hs, rows)]
+
     def _branch_rows_from_prefix(self, enc, cache):
         """Row-form serving: the branches run as causal rows continuing the cached state (exactly the forward_rows_batch
         layout, minus the recomputed state)."""
-        S, _, rows = rows_of(enc)
-        hs = self._rows_hidden([(r["ids"], r["pos"]) for r in rows], cache=cache, prefix_len=len(S))
-        ps = [F.softmax(self.head(h[r["decide"]], h[torch.tensor(r["opts"], device=self.device)]), -1) for h, r in zip(hs, rows)]
+        ps = [F.softmax(z, -1) for z in self.branch_logits_from_prefix(enc, cache)]
         return list(torch.cat(ps).cpu().split([len(p) for p in ps]))   # one device sync for the request, not one per question
 
     @torch.no_grad()
