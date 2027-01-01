@@ -2,8 +2,12 @@
 generator prompt/balancing and response parsing; the kev-deploy Modal configuration. No network.
 Run: uv run python -m pytest tests/test_skill_scripts.py -q
 """
+import ast
 import json
+import shlex
+import subprocess
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -19,6 +23,60 @@ import plan_size  # noqa: E402
 import split_data  # noqa: E402
 
 SPEC = json.loads((SKILL / "assets/workload.example.json").read_text(encoding="utf-8"))
+
+
+def test_modal_input_lock_is_current():
+    subprocess.run(["uv", "lock", "--check", "--offline", "--python", sys.executable,
+                    "--default-index", "https://pypi.org/simple"], cwd=ROOT, check=True)
+
+
+@pytest.mark.parametrize("path", [
+    "skills/kev-deploy/scripts/kev_serve.py",
+    "skills/kev-finetune/scripts/kev_modal.py",
+    "modal_app.py",
+])
+def test_modal_image_uses_locked_dependencies_and_pinned_kernel_overlay(path, tmp_path, monkeypatch):
+    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+    image = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "image" for target in node.targets))
+    layers = [node for node in ast.walk(image) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    locked = {pkg["name"]: pkg["version"] for pkg in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]}
+    kernel_pins = {"flash-linear-attention==0.5.2", "fla-core==0.5.2", "einops==0.8.2", "triton==3.8.0"}
+    installs = [layer for layer in layers if layer.func.attr == "uv_pip_install"]
+    if path == "modal_app.py":
+        sync, = [layer for layer in layers if layer.func.attr == "uv_sync"]
+        options = {kw.arg: ast.literal_eval(kw.value) for kw in sync.keywords if kw.arg != "uv_project_dir"}
+        assert options["extras"] == ["serve"] and options["groups"] == []
+        assert options.get("frozen", True) is True and shlex.split(options["extra_options"]) == ["--no-dev"]
+        assert all(any(kw.arg == "extra_options" and ast.literal_eval(kw.value) == "--no-deps"
+                       for kw in layer.keywords) for layer in installs)
+        pins = {ast.literal_eval(arg) for layer in installs for arg in layer.args
+                if not (isinstance(arg, ast.Name) and arg.id == "CAUSAL_CONV1D")}
+        assert pins - kernel_pins == {f"{pkg}=={locked[pkg]}" for pkg in ("pytest", "iniconfig", "pluggy", "pygments")}
+        assert kernel_pins <= pins
+    else:
+        assert not installs
+        commands = [shlex.split("".join(part.value if isinstance(part, ast.Constant) else ast.unparse(part.value)
+                                        for part in (arg.values if isinstance(arg, ast.JoinedStr) else [arg])))
+                    for layer in layers if layer.func.attr == "run_commands" for arg in layer.args]
+        export, = [args for args in commands if args[:2] == ["uv", "export"]]
+        assert {"--no-dev", "--no-emit-project"} <= set(export)
+        assert export[export.index("--extra") + 1] == "serve"
+        base, overlay = sorted((args for args in commands if args[:3] == ["uv", "pip", "install"]), key=lambda args: "-r" not in args)
+        assert all({"--system", "--no-deps"} <= set(args) for args in (base, overlay))
+        assert base[base.index("-r") + 1] == export[export.index("-o") + 1]
+        assert base[-1] == export[export.index("--project") + 1]
+        assert {arg for arg in overlay if "==" in arg} == kernel_pins
+        requirements = tmp_path / "requirements.txt"
+        export[export.index("--project") + 1] = str(ROOT)
+        export[export.index("-o") + 1] = str(requirements)
+        monkeypatch.setenv("UV_DEFAULT_INDEX", "https://pypi.org/simple/")
+        monkeypatch.setenv("UV_OFFLINE", "1")
+        subprocess.run(export, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        assert "--frozen" in export and "--locked" not in export
+        pins = set(requirements.read_text(encoding="utf-8").splitlines())
+        assert {f"{pkg}=={locked[pkg]}" for pkg in ("torch", "transformers", "fastapi", "typesafe-sdk")} <= pins
+        assert f"pytest=={locked['pytest']}" not in pins
 
 
 def modal_deployment(monkeypatch, **settings):
