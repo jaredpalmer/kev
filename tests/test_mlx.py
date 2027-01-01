@@ -256,6 +256,28 @@ def test_full_weight_kev_matches_its_lora_source_bit_for_bit(models, tmp_path):
         assert all(torch.equal(a, b) for a, b in zip(got, want))
 
 
+def test_mlx_export_folds_the_adapter_and_quantizes(models, tmp_path):
+    """kev.mlx_export writes the pinned Kev-0.8B as a standalone mlx-lm folder: kept in the base's dtype it gives exactly the
+    LoRA path's probabilities (the same merge_lora, the base's fp32 tensors kept fp32), with the head's temperature; with
+    --bits 8 the backbone is quantized (the embedding table packed, so the head is sized from the final norm) and the
+    answers stay within 8-bit noise of it. An existing folder is never overwritten."""
+    from kev.mlx_export import export, load
+    tok, m, _, recs = models
+    info = export(RUN, tmp_path / "bf16")
+    assert info["merged_tensors"] > 0 and info["quantization"] is None
+    t16, bf16 = load(tmp_path / "bf16")
+    assert bf16.dtype == m.dtype and bf16.head.temperature == m.head.temperature
+    for rec in recs:
+        assert all(torch.equal(a, b) for a, b in zip(bf16.probs(bf16.encode(t16, rec)), m.probs(m.encode(tok, rec))))
+    assert export(RUN, tmp_path / "int8", bits=8)["quantization"] == {"bits": 8, "group_size": 64, "mode": "affine"}
+    t8, int8 = load(tmp_path / "int8")
+    assert int8.dtype == "int8" and int8.head.temperature == m.head.temperature
+    for rec in recs:
+        near(int8.probs(int8.encode(t8, rec)), m.probs(m.encode(tok, rec)), bar=0.1, tie=0.05)
+    with pytest.raises(FileExistsError):
+        export(RUN, tmp_path / "int8", bits=8)
+
+
 def near(got, ref, bar, tie):
     """Every question within `bar` of the reference; an argmax may only flip where the reference's top-2 margin is under `tie`."""
     for p, r in zip(got, ref):
